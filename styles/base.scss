@@ -83,3 +83,23 @@ input, textarea, pre {
 
   > .bi { font-size: 2rem; opacity: 0.6; }
 }
+
+/* ── Loading screen (#qb-boot in index.html, removed once the app mounts) ──
+   Plain CSS, no tokens: it shows before anything else has loaded. */
+#qb-boot {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  font: 13px system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: #5c6670;
+  background: #fff;
+
+  img { width: 56px; height: 56px; opacity: 0.9; }
+  .qb-boot-slow { max-width: 320px; text-align: center; opacity: 0; animation: qb-boot-in 0.4s 6s forwards; }
+}
+@keyframes qb-boot-in { to { opacity: 1; } }
+@media (prefers-color-scheme: dark) { #qb-boot { color: #a3abb5; background: #212529; } }
