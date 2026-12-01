@@ -1,5 +1,5 @@
 # Homebrew cask for KevalKThumar/homebrew-tap (Casks/querybook.rb).
-# The release workflow fills in @VERSION@ and @SHA256@ and pushes it to the tap.
+# The release workflow fills in the version and checksum and pushes it to the tap.
 #
 # Written to Homebrew's Cask Cookbook rules (livecheck, zap, auto_updates) so it can move
 # to homebrew/cask once Querybook is notarized and notable enough.
@@ -7,8 +7,7 @@ cask "querybook" do
   version "@VERSION@"
   sha256 "@SHA256@"
 
-  url "https://github.com/KevalKThumar/Querybook/releases/download/v#{version}/Querybook_#{version}_aarch64.dmg",
-      verified: "github.com/KevalKThumar/Querybook/"
+  url "https://github.com/KevalKThumar/Querybook/releases/download/v#{version}/Querybook_#{version}_aarch64.dmg"
   name "Querybook"
   desc "SQLite and SQLCipher database browser"
   homepage "https://github.com/KevalKThumar/Querybook"
@@ -21,7 +20,7 @@ cask "querybook" do
   # Querybook updates itself (Help › Check for Updates… downloads and installs).
   auto_updates true
   depends_on arch: :arm64
-  depends_on macos: ">= :big_sur"
+  depends_on :macos
 
   app "Querybook.app"
 

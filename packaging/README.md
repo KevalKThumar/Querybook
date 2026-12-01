@@ -35,10 +35,14 @@ its own tap for now. Create `KevalKThumar/homebrew-tap` with `Casks/querybook.rb
 
 ```sh
 brew tap kevalkthumar/tap
-HOMEBREW_NO_INSTALL_FROM_API=1 brew install --cask kevalkthumar/tap/querybook
-brew audit --new --cask querybook && brew style --cask querybook && brew livecheck querybook
+HOMEBREW_NO_INSTALL_FROM_API=1 brew install --cask kevalkthumar/tap/querybook   # the full name also trusts the cask
+brew style --cask querybook; brew audit --cask querybook; brew livecheck querybook
+brew audit --new --cask querybook   # fails on notability and Gatekeeper until Querybook is notarized
 brew uninstall --zap --cask querybook
 ```
+
+Homebrew 7 refuses casks from taps you haven't trusted: installing by the full name trusts the cask, but
+running `audit` or `livecheck` first needs `brew trust kevalkthumar/tap`.
 
 ## AUR
 

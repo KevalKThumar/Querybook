@@ -1,6 +1,6 @@
 # Maintainer: Keval Thumar <128049281+KevalKThumar@users.noreply.github.com>
 # AUR package querybook-bin: the release .deb, repackaged.
-# The release workflow fills in @VERSION@ and @SHA256@ and pushes it to the AUR.
+# The release workflow fills in the version and checksum and pushes it to the AUR.
 pkgname=querybook-bin
 pkgver=@VERSION@
 pkgrel=1
