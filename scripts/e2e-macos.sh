@@ -68,10 +68,10 @@ row() {
 type_into() { act --headed type "$1" "$2" || echo "  (couldn't type into $1)"; }
 # Paste SQL into a new SQL tab and run it, once the editor holds it (a run that overtakes the text runs nothing).
 # Typed SQL keeps the app's accessibility busy for 5-9 s after (WebKit rebuilds it per keystroke), and
-# keys pressed meanwhile go missing; a paste is one edit.
+# keys pressed meanwhile go missing; a paste is one edit. Run all is pressed, not ⌘↩: a lost key ran nothing.
 run_sql() {
   key cmd+t; wait_text "Write SQL here"; ad focus "$(ref textfield 'Write SQL here')" >/dev/null
-  type_cell "$1"; key escape; key cmd+return
+  type_cell "$1"; key escape; click button "Run all"   # Escape closes the suggestions
 }
 # The focused text field (the grid's cell editor, the SQL editor): headed `type` can't target the cell
 # editor (no AXFocusedUIElement), and per-key presses drop or double keystrokes, so paste the text over
@@ -407,7 +407,11 @@ click button Encryption; click button "Remove encryption"
 see "removing without the current password is refused" "The current password is wrong"
 check "…and the file stays encrypted" "$(q 'select 1' | grep -c 'not a database')" "1"
 type_into "$(ref textfield '' --state secure)" "$KEY2"   # the first field is the current password
-click button "Remove encryption"; wait_text "Not encrypted" 15000
+click button "Remove encryption"
+wait_text "Not encrypted" 15000 || {   # a key lost in typing gets the same refusal: type it once more
+  echo "  (still encrypted: typing the current password again)"
+  f=$(ref textfield '' --state secure); ad focus "$f" >/dev/null; key cmd+a; key delete; type_into "$f" "$KEY2"
+  click button "Remove encryption"; wait_text "Not encrypted" 15000; }
 check "remove encryption" "$(head -c 15 "$DB") $(q 'pragma integrity_check')" "SQLite format 3 ok"
 quit
 
@@ -444,8 +448,9 @@ see "About shows the version" "Version 1."; key escape
 quit
 
 # ── A blank window: the watchdog offers Reload, which keeps pending changes ──
-# Launched directly (open -a can't pass the variable); the watchdog waits 20 s in release builds.
-QUERYBOOK_E2E_NO_READY=1 "$APP/Contents/MacOS/querybook" "$HELPDB" >/dev/null 2>&1 &
+# Through open, like a user's launch: a binary started from the shell isn't made the active app, and
+# keys then go to whatever is in front. The watchdog waits 20 s in release builds.
+open -a "$APP" --env QUERYBOOK_E2E_NO_READY=1 "$HELPDB"
 wait_text notes 15000
 run_sql "INSERT INTO notes (body) VALUES ('pending-before-reload')"
 see "a change is pending before the reload" "Unsaved changes"
@@ -455,12 +460,13 @@ see "…Reload Window brings the window back with its changes still pending" "Un
 check "…and nothing was written" "$(sqlite3 "$HELPDB" "select count(*) from notes where body='pending-before-reload'")" 0
 # It fires again after the reload; Close Window goes through the close prompt.
 wait_text "didn't finish loading" 40000; click button "Close Window" --exact
-wait_text "Don't Save" 10000; click button "Don't Save" --exact
+asked=$(wait_text "Don't Save" 10000 && echo asked || echo "no prompt"); click button "Don't Save" --exact
 for _ in $(seq 20); do pgrep -xq querybook || break; sleep 0.5; done
-check "…Close Window asks about the change, and Don't Save closes it" "$(pgrep -xq querybook && echo running || echo closed)" closed
+check "…Close Window asks about the change, and Don't Save closes it" "$asked $(pgrep -xq querybook && echo running || echo closed)" "asked closed"
 
 # ── A crash: the next launch offers the report ──
 QUERYBOOK_E2E_CRASH=backend "$APP/Contents/MacOS/querybook" "$HELPDB" >/dev/null 2>&1 &
+for _ in $(seq 30); do pgrep -xq querybook && break; sleep 0.3; done   # started (a check before exec would pass falsely)
 for _ in $(seq 40); do pgrep -xq querybook || break; sleep 0.3; done
 check "the test crash ends the app" "$(pgrep -xq querybook && echo running || echo ended)" ended
 # macOS's own "quit unexpectedly" reporter may come up too; close it.
