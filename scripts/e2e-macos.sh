@@ -2,7 +2,9 @@
 # End-to-end test of the macOS app through its accessibility tree, with agent-desktop
 # (npm install -g agent-desktop). Drives the real UI on a throwaway database: browse,
 # edit + Write Changes, Revert, the SQL editor, History, integrity check, column resize,
-# column filters (= <> != contains), the cell inspector opening on click, the close
+# column filters (= <> != contains), a 300000-row table (rows on screen fill in after ⌘↓,
+# two filters, a mouse-wheel fling, a resize, a tab switch, a sort and an edit; a view still
+# pages), the cell inspector opening on click, the close
 # prompt, opening any extension (File › Open, Finder, Open With), the Dock icon's recent
 # databases, encrypt / unlock / change / remove encryption (change and remove need the
 # current password), then the Help menu, Settings and About, the one-time update question,
@@ -165,6 +167,10 @@ INSERT INTO customers VALUES (1,'Ada','ada@example.com',NULL),(2,'Grace','grace@
 INSERT INTO orders VALUES (1,1,50.5),(2,2,250),(3,3,120);
 CREATE TABLE readings (id INTEGER PRIMARY KEY, status INTEGER);
 INSERT INTO readings (status) VALUES (1),(2),(3),(5),(6),(8);
+CREATE TABLE big (id INTEGER PRIMARY KEY, label TEXT, kind TEXT, num INTEGER);
+WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 300000)
+INSERT INTO big SELECT i, printf('item-%06d', i), CASE i % 3 WHEN 0 THEN 'alpha' WHEN 1 THEN 'beta' ELSE 'gamma' END, i % 100 FROM r;
+CREATE VIEW big_v AS SELECT id, label FROM big WHERE id % 7 = 0;
 SQL
 # Databases named like app exports: a plain .Logger and a SQLCipher .Veroval.
 LOGGER=$DIR/shop.Logger VEROVAL=$DIR/shop.Veroval
@@ -239,6 +245,89 @@ row customers; wait_text grace@example.com
 nm=$(filter_field 1)   # id, name, email, notes
 filter_sees "a text filter still means contains" "$nm" "race" "1 row"
 filter_sees "clearing it shows all customers" "$nm" "" "3 rows"
+
+# ── Big table: rows on screen never stay blank (scroll, filters, fling, resize, tab switch, sort, edit) ──
+# "top bottom" of the grid's visible body: below the filter row, above the window's bottom edge.
+grid_span() {
+  local fy fh
+  read -r _ fy _ fh <<<"$(box "$(filter_field 0)")"
+  echo "$((fy + fh)) $(ad list-windows --app Querybook | jq -r '.data[0].bounds | .y + .height | round')"
+}
+# How many `big` labels are drawn in that span. A row whose page hasn't arrived has none.
+labels_on_screen() {
+  local top bottom; read -r top bottom <<<"$(grid_span)"
+  ad snapshot --app Querybook --include-bounds | jq --argjson t "$top" --argjson b "$bottom" \
+    '[.. | objects | select(.role == "statictext" and (.name // "" | startswith("item-"))
+       and (.bounds.y | type) == "number" and .bounds.y >= $t and .bounds.y + .bounds.height <= $b)] | length'
+}
+# filled "what": within about 3 s every row on screen shows its label (slack: status bar, a cut-off last row).
+filled() {
+  local top bottom want got=0; read -r top bottom <<<"$(grid_span)"
+  want=$(( (bottom - top) / 28 - 3 ))
+  for _ in $(seq 8); do got=$(labels_on_screen); [ "$got" -ge "$want" ] && break; sleep 0.4; done
+  [ "$got" -ge "$want" ] && check "$1" ok ok || check "$1" "$got rows with text" "$want or more"
+}
+big_filter() { filter_field "$1"; }   # big's columns: 0 id, 1 label, 2 kind, 3 num
+to_label_column() { focus_grid; key right; }   # from no selection, → lands on column 1
+
+row big; see "big lists its 300000 rows" "300000 rows" 15000
+close_inspector
+filled "the first screen of a 300000-row table is filled"
+to_label_column; key cmd+down; see "⌘↓ shows its last row" item-300000
+filled "…and every row around it"
+key cmd+up; see "⌘↑ shows its first row" item-000001
+
+# Two filters: kind contains beta, num >= 50.
+want=$(q "select count(*) from big where kind like '%beta%' and num >= 50")
+last=$(q "select label from big where kind like '%beta%' and num >= 50 order by id desc limit 1")
+set_filter "$(big_filter 2)" beta
+filter_sees "two filters on a big table: the count matches" "$(big_filter 3)" ">=50" "$want rows"
+to_label_column; key cmd+down; see "with two filters, ⌘↓ shows the last match" "$last"
+filled "…and every row around it"
+# A fast fling up with the mouse wheel: whatever lands on screen fills in.
+read -r top bottom <<<"$(grid_span)"
+wx=$(ad list-windows --app Querybook | jq -r '.data[0].bounds | .x + .width / 3 | round')
+front; for _ in 1 2 3 4 5 6; do ad --headed mouse-wheel --x "$wx" --y "$(( (top + bottom) / 2 ))" --dy 150 >/dev/null; done
+filled "after a mouse-wheel fling with two filters, the rows on screen fill in"
+
+# Filtering while scrolled to the end: the few matches show, from the top.
+set_filter "$(big_filter 2)" ""; set_filter "$(big_filter 3)" ""; wait_text "300000 rows"
+to_label_column; key cmd+down; wait_text item-300000
+filter_sees "filtering at the end of a big table shows the matches" "$(big_filter 1)" "item-00012" "10 rows"
+see "…from the first one" item-000120
+set_filter "$(big_filter 1)" ""; wait_text "300000 rows"
+
+# A tab shown again (it was display:none) keeps its rows.
+to_label_column; key cmd+down; wait_text item-300000
+row customers; wait_text grace@example.com
+row big; see "switching tabs and back keeps big's rows" item-300000
+filled "…all of them filled"
+
+# A taller window fills the new space at the bottom.
+read -r ww wh <<<"$(ad list-windows --app Querybook | jq -r '.data[0].bounds | "\(.width | round) \(.height | round)"')"
+ad resize-window --app Querybook --width "$ww" --height "$((wh + 240))" >/dev/null; sleep 0.8
+filled "a taller window fills the rows at its bottom"
+ad resize-window --app Querybook --width "$ww" --height "$wh" >/dev/null; sleep 0.5
+
+# Sorting while at the end starts at the top of the sorted rows (num 0: ids 100, 200, …).
+# Click num's header until $1 shows: a physical click now and then goes missing, and the next
+# sort shows within a second, so a second click after 3 s can't skip one.
+sort_num() { for _ in 1 2; do tap "$(ref statictext num --exact)"; wait_text "$1" 3000 && return 0; done; return 1; }
+sort_num item-000100; see "a sort at the end of the table shows its first row" item-000100
+sort_num item-000099; sort_num item-000001   # descending (num 99 first), then unsorted
+
+# An edit far down keeps the grid there (only a filter or sort goes back to the top).
+to_label_column; key cmd+down; wait_text item-300000; key return
+focused_is item-300000 && type_cell "edited-last"; key return
+see "an edit at the end of a big table keeps it in view" edited-last
+check "…and waits for Write Changes" "$(q 'select label from big where id = 300000')" item-300000
+click button Revert; see "Revert brings the label back" item-300000
+
+# A view has no row key: it still pages with LIMIT/OFFSET.
+row big_v; see "a big view lists its rows" "42857 rows" 15000
+to_label_column; key cmd+down; see "…and pages to its last one" item-299999
+filled "…with every row on screen filled"
+row customers; wait_text grace@example.com   # the inspector checks below use its rows
 
 # ── Cell inspector opens on click ──
 close_inspector
