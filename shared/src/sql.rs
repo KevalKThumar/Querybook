@@ -32,6 +32,39 @@ pub fn may_end_txn(statement: &str) -> bool {
     starts_with_keyword(statement, &["COMMIT", "END", "RELEASE"])
 }
 
+/// Statements Import SQL refuses, as the keyword to name in the error, or None.
+/// `SAVEPOINT`, `RELEASE` and `ROLLBACK` could write or throw away the pending
+/// changes without the user choosing to; `VACUUM` rewrites the file (and
+/// `VACUUM INTO` writes a new one); `ATTACH` and `DETACH` reach other files.
+pub fn import_refuses(statement: &str) -> Option<&'static str> {
+    const REFUSED: [&str; 6] = ["ATTACH", "DETACH", "VACUUM", "SAVEPOINT", "RELEASE", "ROLLBACK"];
+    REFUSED.into_iter().find(|w| starts_with_keyword(statement, &[*w]))
+}
+
+/// PRAGMAs Import SQL runs. `write`: the script may also set it. The rest
+/// (key, rekey, journal_mode, writable_schema…) change how the file is stored
+/// or locked, outside the pending changes, so a script doesn't get to run them.
+pub fn import_allows_pragma(name: &str, sets_value: bool) -> bool {
+    /// Checks and lookups; their argument is a table or index name, or a row limit.
+    const READ: [&str; 11] = [
+        "foreign_key_check",
+        "foreign_key_list",
+        "index_info",
+        "index_list",
+        "index_xinfo",
+        "integrity_check",
+        "quick_check",
+        "schema_version",
+        "table_info",
+        "table_list",
+        "table_xinfo",
+    ];
+    const WRITE: [&str; 4] = ["application_id", "defer_foreign_keys", "foreign_keys", "user_version"];
+    let is = |list: &[&str]| list.iter().any(|p| p.eq_ignore_ascii_case(name));
+    // schema_version is the one lookup whose argument would write (and can corrupt the file).
+    is(&WRITE) || (is(&READ) && !(sets_value && name.eq_ignore_ascii_case("schema_version")))
+}
+
 /// Tokens that aren't comments or whitespace, with the byte offset each one ends at.
 fn significant_tokens(src: &str) -> Vec<(usize, Tok, &str)> {
     let mut end = 0;
@@ -128,6 +161,29 @@ fn where_sql(filters: &[(String, String)], params: &mut Vec<Cell>) -> String {
     if parts.is_empty() { String::new() } else { format!(" WHERE {}", parts.join(" AND ")) }
 }
 
+/// `SELECT <select> FROM table WHERE <filters> ORDER BY <sort>, <key>`: the grid's rows, in
+/// grid order. Ordering by the key last keeps that order the same from one query to the next.
+fn grid_select(
+    select: &[String],
+    table: &str,
+    key: &RowKey,
+    sort: Option<&(String, bool)>,
+    filters: &[(String, String)],
+    params: &mut Vec<Cell>,
+) -> String {
+    let mut sql = format!("SELECT {} FROM {}", select.join(", "), quote_ident(table));
+    sql += &where_sql(filters, params);
+    let mut order: Vec<String> = Vec::new();
+    if let Some((col, desc)) = sort {
+        order.push(format!("{} {}", quote_ident(col), if *desc { "DESC" } else { "ASC" }));
+    }
+    order.extend(key.exprs());
+    if !order.is_empty() {
+        sql += &format!(" ORDER BY {}", order.join(", "));
+    }
+    sql
+}
+
 /// `SELECT <key cells>, * ...` page for the data grid. Rows are ordered by the sort
 /// column, then the key, so LIMIT/OFFSET pages are stable.
 pub fn select_page(
@@ -141,20 +197,49 @@ pub fn select_page(
     let mut params = Vec::new();
     let mut select: Vec<String> = key.exprs();
     select.push("*".into());
-    let mut sql = format!("SELECT {} FROM {}", select.join(", "), quote_ident(table));
-    sql += &where_sql(filters, &mut params);
-    let mut order: Vec<String> = Vec::new();
-    if let Some((col, desc)) = sort {
-        order.push(format!("{} {}", quote_ident(col), if *desc { "DESC" } else { "ASC" }));
-    }
-    order.extend(key.exprs());
-    if !order.is_empty() {
-        sql += &format!(" ORDER BY {}", order.join(", "));
-    }
+    let mut sql = grid_select(&select, table, key, sort, filters, &mut params);
     sql += " LIMIT ? OFFSET ?";
     params.push(Cell::Int(limit.to_string()));
     params.push(Cell::Int(offset.to_string()));
     (sql, params)
+}
+
+/// The key of every row the grid shows, in grid order. The backend keeps the list, and
+/// `select_by_keys` then reads any page of it with index lookups instead of a scan.
+pub fn select_keys(
+    table: &str,
+    key: &RowKey,
+    sort: Option<&(String, bool)>,
+    filters: &[(String, String)],
+) -> (String, Vec<Cell>) {
+    let mut params = Vec::new();
+    let sql = grid_select(&key.exprs(), table, key, sort, filters, &mut params);
+    (sql, params)
+}
+
+/// The rows of `n` keys from `select_keys`, in that order and in `select_page`'s shape
+/// (key cells, then `*`). Params: the keys, row after row. Not for views (no key).
+pub fn select_by_keys(table: &str, key: &RowKey, n: usize) -> String {
+    let exprs = key.exprs();
+    let t = quote_ident(table);
+    if n == 0 {
+        // No rows, but still the column names.
+        let select: Vec<String> = exprs.into_iter().chain(["*".into()]).collect();
+        return format!("SELECT {} FROM {t} LIMIT 0", select.join(", "));
+    }
+    let names: Vec<String> = (0..exprs.len()).map(|i| format!("k{i}")).collect();
+    let holes = vec!["?"; exprs.len()].join(", ");
+    let values: Vec<String> = (0..n).map(|p| format!("({p}, {holes})")).collect();
+    let select: Vec<String> = exprs.iter().map(|e| format!("t.{e}")).chain(["t.*".into()]).collect();
+    let on: Vec<String> = exprs.iter().zip(&names).map(|(e, k)| format!("t.{e} = k.{k}")).collect();
+    // CROSS JOIN keeps k as the outer loop, so each key is one index lookup into the table.
+    format!(
+        "WITH k(p, {}) AS (VALUES {}) SELECT {} FROM k CROSS JOIN {t} AS t ON {} ORDER BY k.p",
+        names.join(", "),
+        values.join(", "),
+        select.join(", "),
+        on.join(" AND ")
+    )
 }
 
 pub fn count_rows(table: &str, filters: &[(String, String)]) -> (String, Vec<Cell>) {
@@ -364,6 +449,25 @@ mod tests {
     }
 
     #[test]
+    fn what_import_sql_refuses() {
+        assert_eq!(import_refuses("ATTACH DATABASE 'x.db' AS a"), Some("ATTACH"));
+        assert_eq!(import_refuses("-- tidy\n vacuum into 'copy.db'"), Some("VACUUM"));
+        assert_eq!(import_refuses("RELEASE querybook"), Some("RELEASE"));
+        assert_eq!(import_refuses("/* undo */ ROLLBACK TO querybook"), Some("ROLLBACK"));
+        assert_eq!(import_refuses("savepoint querybook"), Some("SAVEPOINT"));
+        assert_eq!(import_refuses("DETACH a"), Some("DETACH"));
+        assert_eq!(import_refuses("INSERT INTO t VALUES ('ATTACH')"), None);
+        assert_eq!(import_refuses("CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT RAISE(ROLLBACK, 'no'); END"), None);
+
+        assert!(import_allows_pragma("foreign_keys", true) && import_allows_pragma("DEFER_FOREIGN_KEYS", true));
+        assert!(import_allows_pragma("user_version", true) && import_allows_pragma("table_xinfo", true));
+        assert!(import_allows_pragma("schema_version", false) && !import_allows_pragma("schema_version", true));
+        for refused in ["key", "rekey", "journal_mode", "writable_schema", "cipher_page_size", "temp_store_directory"] {
+            assert!(!import_allows_pragma(refused, true) && !import_allows_pragma(refused, false), "{refused}");
+        }
+    }
+
+    #[test]
     fn if_not_exists_and_if_exists() {
         assert_eq!(create_if_not_exists("CREATE TABLE t(a)"), "CREATE TABLE IF NOT EXISTS t(a)");
         assert_eq!(create_if_not_exists("CREATE TABLE \"my t\" (a)"), "CREATE TABLE IF NOT EXISTS \"my t\" (a)");
@@ -412,6 +516,24 @@ mod tests {
             params,
             vec![Cell::Text("%50\\%%".into()), Cell::Text("18".into()), Cell::Int("200".into()), Cell::Int("400".into())]
         );
+    }
+
+    #[test]
+    fn pages_by_key() {
+        let filters = vec![("name".into(), "a".into())];
+        let (sql, params) = select_keys("users", &RowKey::Rowid, Some(&("age".into(), false)), &filters);
+        assert_eq!(sql, r#"SELECT _rowid_ FROM "users" WHERE CAST("name" AS TEXT) LIKE ? ESCAPE '\' ORDER BY "age" ASC, _rowid_"#);
+        assert_eq!(params, vec![Cell::Text("%a%".into())]);
+        assert_eq!(
+            select_by_keys("users", &RowKey::Rowid, 2),
+            r#"WITH k(p, k0) AS (VALUES (0, ?), (1, ?)) SELECT t._rowid_, t.* FROM k CROSS JOIN "users" AS t ON t._rowid_ = k.k0 ORDER BY k.p"#
+        );
+        let pk = RowKey::Pk(vec!["a".into(), "b".into()]);
+        assert_eq!(
+            select_by_keys("t", &pk, 1),
+            r#"WITH k(p, k0, k1) AS (VALUES (0, ?, ?)) SELECT t."a", t."b", t.* FROM k CROSS JOIN "t" AS t ON t."a" = k.k0 AND t."b" = k.k1 ORDER BY k.p"#
+        );
+        assert_eq!(select_by_keys("t", &pk, 0), r#"SELECT "a", "b", * FROM "t" LIMIT 0"#);
     }
 
     #[test]

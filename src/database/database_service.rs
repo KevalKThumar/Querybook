@@ -18,14 +18,16 @@ use shared::{
 };
 
 use crate::database::database_constant::{
-    CMD_CANCEL, CMD_CHANGE_HISTORY, CMD_CLEAR_CHANGE_HISTORY, CMD_CONNECT, CMD_CSV_PREVIEW, CMD_EXECUTE,
+    CMD_BUILD_KEYS, CMD_CANCEL, CMD_CHANGE_HISTORY, CMD_CLEAR_CHANGE_HISTORY, CMD_CONNECT, CMD_CSV_PREVIEW, CMD_DROP_KEYS,
+    CMD_EXECUTE, CMD_PAGE_BY_KEYS,
     CMD_EXEC_SCRIPT, CMD_EXPORT_CSV, CMD_EXPORT_SQL, CMD_IMPORT_CSV, CMD_IMPORT_SQL, CMD_OPEN_DIALOG, CMD_OPEN_PATH,
     CMD_PICK_IMPORT_FILE, CMD_QUERY, CMD_SESSION_INFO, CMD_SET_ENCRYPTION, CMD_WRITE_CHANGES, HISTORY_SEPARATOR,
     MAX_HISTORY, MAX_RECENT_FILES, SNIPPET_NAME_SEPARATOR, SQL_BEGIN_EDIT, SQL_FOREIGN_KEYS, SQL_LOAD_SCHEMA,
     SQL_REVERT_CHANGES, SQL_TABLE_COLUMNS, STORAGE_HISTORY_PREFIX, STORAGE_RECENT_FILES, STORAGE_SNIPPETS,
 };
 use crate::database::database_structure::{
-    ColumnInfo, CsvPreviewRequest, DatabaseService, EncryptionRequest, ExportCsvRequest, ExportItem, ExportSqlRequest,
+    BuildKeysRequest, ColumnInfo, CsvPreviewRequest, DatabaseService, EncryptionRequest, ExportCsvRequest, ExportItem,
+    ExportSqlRequest, PageByKeysRequest, SlotRequest,
     ForeignKey, HistoryRequest, ImportCsvRequest, KeyRequest,
     OpenDialogRequest, PathRequest, PickFileRequest, SchemaObject, ScriptRequest, SqlRequest,
 };
@@ -97,6 +99,34 @@ impl DatabaseService {
 
     pub async fn query(sql: &str, params: &[Cell], toast: ToastService) -> Option<ResultSet> {
         Self::call(CMD_QUERY, &SqlRequest { sql, params }, toast).await
+    }
+
+    // Keval Thumar
+    // Have the backend keep the row keys of grid `slot` (from `sql::select_keys`).
+    // Some(Some(rows)); Some(None) when there are too many (page with LIMIT/OFFSET then);
+    // None when it failed (toasted).
+    pub async fn build_keys(slot: u32, generation: u32, sql: &str, params: &[Cell], toast: ToastService) -> Option<Option<usize>> {
+        Self::call(CMD_BUILD_KEYS, &BuildKeysRequest { slot, generation, sql, params }, toast).await
+    }
+
+    // Keval Thumar
+    // Rows `offset..offset + n` of grid `slot`'s key list, read with `sql::select_by_keys`.
+    pub async fn page_by_keys(
+        slot: u32,
+        generation: u32,
+        sql: &str,
+        offset: usize,
+        n: usize,
+        toast: ToastService,
+    ) -> Option<ResultSet> {
+        Self::call(CMD_PAGE_BY_KEYS, &PageByKeysRequest { slot, generation, sql, offset, n }, toast).await
+    }
+
+    // Grid `slot` closed: free its key list.
+    pub async fn drop_keys(slot: u32) {
+        if let Err(e) = OsBridge::invoke::<_, ()>(CMD_DROP_KEYS, &SlotRequest { slot }).await {
+            error!("drop_keys: {e}");
+        }
     }
 
     pub async fn execute(sql: &str, params: &[Cell], toast: ToastService) -> Option<ExecOutcome> {

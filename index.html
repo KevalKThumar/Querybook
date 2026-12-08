@@ -14,7 +14,18 @@
     <!-- Trunk entry point: builds the Rust/Wasm binary -->
     <link data-trunk rel="rust" data-wasm-opt="z" />
     <link data-trunk rel="scss" href="styles/global.scss" />
+
+    <!-- No inline <style> or <script> here. Tauri gives each one a CSP nonce, and with a
+         nonce in style-src WebKit ignores 'unsafe-inline', which blocks style="" attributes
+         (the grid's column widths: resizing does nothing). -->
   </head>
   <body>
+    <!-- Shown until the app mounts (it removes #qb-boot). Styled in base.scss, which loads
+         without the app: if it never starts, the backend watchdog offers Reload / Report a Problem. -->
+    <div id="qb-boot" role="status">
+      <img src="/querybook.png" alt="" />
+      <div>Loading Querybook…</div>
+      <div class="qb-boot-slow">Still loading? If this window stays blank, Querybook will offer to reload it.</div>
+    </div>
   </body>
 </html>

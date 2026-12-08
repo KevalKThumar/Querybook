@@ -1,15 +1,19 @@
 //! DataGrid — browse and edit one table or view, on top of the shared `<Grid/>`.
 //!
-//! This component owns the data side: rows are fetched in `CHUNK_ROWS` pages
-//! with LIMIT/OFFSET (ordered by the sort column then the row key, so pages are
-//! stable) as they scroll into view, plus sort/filters and the SQL behind each
-//! edit / duplicate / delete. Every write runs inside the pending savepoint.
+//! This component owns the data side: after each reset the backend lists the
+//! row keys of the filtered, sorted rows once (`sql::select_keys`), and rows are
+//! then fetched in `CHUNK_ROWS` pages by key — index lookups, not scans — one page
+//! at a time, the ones on screen first. Views (no key) and tables over the
+//! backend's key-list cap page with LIMIT/OFFSET instead. It also owns sort/filters
+//! and the SQL behind each edit / duplicate / delete. Every write runs inside the
+//! pending savepoint.
 //! It also follows foreign keys (opening the parent table filtered to the
 //! referenced row) and feeds the cell inspector, fetching blob bytes by key.
 //!
 //! Author: Keval Thumar
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -20,9 +24,20 @@ use shared::Cell;
 use super::data_grid_view::data_grid_view;
 use crate::database::database_constant::{CHUNK_ROWS, INSPECT_MAX_BYTES};
 use crate::database::database_structure::{
-    ColumnInfo, DatabaseService, FkJump, ForeignKey, GridSelection, SchemaObject, TabKind,
+    ColumnInfo, DatabaseService, FkJump, ForeignKey, GridSelection, Paging, SchemaObject, TabKind,
 };
 use crate::shared::services::toast_service::ToastService;
+
+/// Each grid's slot for its key list in the backend.
+static NEXT_SLOT: AtomicU32 = AtomicU32::new(1);
+
+/// The page to fetch next while rows `first..end` are on screen: the first missing
+/// one among them, then the one below (so a slow scroll never waits). Page 0 always
+/// counts: it brings the column names, even for an empty table.
+pub fn next_chunk(first: usize, end: usize, total: usize, loaded: impl Fn(usize) -> bool) -> Option<usize> {
+    let last = end.max(first + 1) - 1;
+    (first / CHUNK_ROWS..=last / CHUNK_ROWS + 1).find(|&c| (c == 0 || c * CHUNK_ROWS < total) && !loaded(c))
+}
 
 // Keval Thumar
 /// Grid for the object `name`. Reloads whenever `data_version` changes.
@@ -52,10 +67,12 @@ pub fn DataGrid(
     let sort = RwSignal::new(None::<(String, bool)>);
     let total = RwSignal::new(0usize);
     let chunks = RwSignal::new(HashMap::<usize, Vec<Vec<Cell>>>::new());
-    let in_flight = StoredValue::new(HashSet::<usize>::new());
+    // The page being fetched. One at a time: pages scrolled past while it loads are never asked for.
+    let in_flight = StoredValue::new(None::<usize>);
+    let paging = StoredValue::new(Paging::Building);
+    let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
     // Bumped on every reset so late responses for stale pages are dropped.
     let generation = StoredValue::new(0u32);
-    let ready = RwSignal::new(false);
     let range = RwSignal::new((0usize, 0usize));
     let selection = RwSignal::new(GridSelection::None);
     let delete_open = RwSignal::new(false);
@@ -73,70 +90,90 @@ pub fn DataGrid(
     let key_cells = move |i: usize| row_untracked(i).map(|row| row.into_iter().take(key_width()).collect::<Vec<_>>());
 
     let fetch_chunk = move |chunk: usize| {
-        if chunks.with_untracked(|m| m.contains_key(&chunk)) || in_flight.with_value(|s| s.contains(&chunk)) {
-            return;
-        }
-        in_flight.update_value(|s| {
-            s.insert(chunk);
-        });
+        in_flight.set_value(Some(chunk));
         let generation_at_start = generation.get_value();
-        let (query, params) = sql::select_page(
-            &name.get_value(),
-            &key.get_untracked(),
-            sort.get_untracked().as_ref(),
-            &active_filters(),
-            CHUNK_ROWS,
-            chunk * CHUNK_ROWS,
-        );
+        let (table, k) = (name.get_value(), key.get_untracked());
+        let offset = chunk * CHUNK_ROWS;
+        let by_key = paging.get_value() == Paging::Keys;
+        let n = CHUNK_ROWS.min(total.get_untracked().saturating_sub(offset));
+        let (query, params) = if by_key {
+            (sql::select_by_keys(&table, &k, n), Vec::new())
+        } else {
+            sql::select_page(&table, &k, sort.get_untracked().as_ref(), &active_filters(), CHUNK_ROWS, offset)
+        };
         spawn_local(async move {
-            let result = DatabaseService::query(&query, &params, toast).await;
+            let result = if by_key {
+                DatabaseService::page_by_keys(slot, generation_at_start, &query, offset, n, toast).await
+            } else {
+                DatabaseService::query(&query, &params, toast).await
+            };
             if generation.get_value() != generation_at_start {
                 return;
             }
-            in_flight.update_value(|s| {
-                s.remove(&chunk);
-            });
+            in_flight.set_value(None);
+            // A failed page stays missing; the next scroll asks for it again.
             if let Some(rs) = result {
                 let names: Vec<String> = rs.columns.iter().skip(key_width()).cloned().collect();
                 if columns.with_untracked(|c| *c != names) {
                     filters.set(vec![String::new(); names.len()]);
                     columns.set(names);
                 }
+                // This re-runs the fetch effect below, which asks for the next page.
                 chunks.update(|m| {
                     m.insert(chunk, rs.rows);
                 });
             }
         });
     };
-    let fetch_range = move |(first, end): (usize, usize)| {
-        let last = end.max(first + 1) - 1;
-        (first / CHUNK_ROWS..=last / CHUNK_ROWS).for_each(fetch_chunk);
+    // Ask for the next page on screen (then the one below), unless a page or the key list is loading.
+    let fetch_next = move || {
+        if paging.get_value() == Paging::Building || in_flight.get_value().is_some() {
+            return;
+        }
+        let (first, end) = range.get_untracked();
+        if let Some(chunk) = chunks.with_untracked(|m| next_chunk(first, end, total.get_untracked(), |c| m.contains_key(&c))) {
+            fetch_chunk(chunk);
+        }
     };
 
-    // Drop cached pages; refetch the count + whatever is on screen.
+    // Drop cached pages, list the rows' keys again (or count them), then fetch what's on screen.
     let reset = move || {
         generation.update_value(|g| *g += 1);
-        in_flight.update_value(|s| s.clear());
+        in_flight.set_value(None);
+        paging.set_value(Paging::Building);
         chunks.set(HashMap::new());
         let generation_at_start = generation.get_value();
-        let (query, params) = sql::count_rows(&name.get_value(), &active_filters());
+        let (table, k, filters_now) = (name.get_value(), key.get_untracked(), active_filters());
+        let (keys_query, keys_params) = sql::select_keys(&table, &k, sort.get_untracked().as_ref(), &filters_now);
+        let (count_query, count_params) = sql::count_rows(&table, &filters_now);
         spawn_local(async move {
-            if let Some(rs) = DatabaseService::query(&query, &params, toast).await {
-                if generation.get_value() == generation_at_start {
+            let listed = if k == RowKey::ReadOnly {
+                Some(None)
+            } else {
+                DatabaseService::build_keys(slot, generation_at_start, &keys_query, &keys_params, toast).await
+            };
+            let counted = match listed {
+                Some(Some(n)) => Some((Paging::Keys, n)),
+                // A view (no key), or too many rows to list: count them and page with LIMIT/OFFSET.
+                Some(None) => DatabaseService::query(&count_query, &count_params, toast).await.map(|rs| {
                     let n = rs.rows.first().and_then(|r| r.first()).map(Cell::display).unwrap_or_default();
-                    total.set(n.parse().unwrap_or(0));
-                }
+                    (Paging::Offset, n.parse().unwrap_or(0))
+                }),
+                None => None, // failed (toasted): show no rows until Refresh
+            };
+            if generation.get_value() != generation_at_start {
+                return;
             }
+            let (mode, n) = counted.unwrap_or((Paging::Building, 0));
+            paging.set_value(mode);
+            total.set(n);
+            fetch_next();
         });
-        // Chunk 0 always: it also brings the column names for empty tables.
-        fetch_chunk(0);
-        fetch_range(range.get_untracked());
     };
 
     // (Re)load columns + row key, then data. Runs on mount and on every data_version bump.
     Effect::new(move |_| {
         data_version.track();
-        ready.set(false);
         spawn_local(async move {
             let table = name.get_value();
             let cols = DatabaseService::load_columns(&table, toast).await;
@@ -144,17 +181,16 @@ pub fn DataGrid(
             let object = schema.with_untracked(|s| s.iter().find(|o| o.name == table).cloned());
             key.set(object.map_or(RowKey::ReadOnly, |o| o.row_key(&cols)));
             column_info.set_value(cols);
-            ready.set(true);
             reset();
         });
     });
-    // Fetch pages as they scroll into view.
+    // Fetch pages as they scroll into view, and the next one each time a page lands.
     Effect::new(move |_| {
-        let visible = range.get();
-        if ready.get() {
-            fetch_range(visible);
-        }
+        range.track();
+        chunks.track();
+        fetch_next();
     });
+    on_cleanup(move || spawn_local(DatabaseService::drop_keys(slot)));
 
     let cell_at = Callback::new(move |(i, c): (usize, usize)| -> Option<Cell> {
         let kw = key.with(RowKey::width);
@@ -416,4 +452,27 @@ pub fn DataGrid(
         on_inspect_apply,
         on_toggle_inspector,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_on_screen_first_then_one_below() {
+        let none = |_: usize| false;
+        // Rows 0..30 of 1000: page 0, then page 1 below it, then nothing.
+        assert_eq!(next_chunk(0, 30, 1000, none), Some(0));
+        assert_eq!(next_chunk(0, 30, 1000, |c| c == 0), Some(1));
+        assert_eq!(next_chunk(0, 30, 1000, |c| c <= 1), None);
+        // Rows across two pages: both of them before the one below.
+        let (first, end, total) = (CHUNK_ROWS - 5, CHUNK_ROWS + 20, 10 * CHUNK_ROWS);
+        assert_eq!(next_chunk(first, end, total, none), Some(0));
+        assert_eq!(next_chunk(first, end, total, |c| c == 0), Some(1));
+        assert_eq!(next_chunk(first, end, total, |c| c <= 1), Some(2));
+        // Nothing past the last row, but page 0 even for an empty table (column names).
+        assert_eq!(next_chunk(0, 30, 30, |c| c == 0), None);
+        assert_eq!(next_chunk(0, 0, 0, none), Some(0));
+        assert_eq!(next_chunk(0, 0, 0, |c| c == 0), None);
+    }
 }

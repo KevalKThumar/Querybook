@@ -68,6 +68,15 @@
   &.picked .qgrid-rownum { background: $primary; color: #fff; }
 }
 
+// Rows whose page hasn't arrived yet: a muted bar per cell, so they read as loading, not empty.
+.qgrid-row.loading .qgrid-cell::before {
+  content: "";
+  width: 60%;
+  height: 8px;
+  border-radius: $radius-sm;
+  background: $bg-subtle;
+}
+
 .qgrid-rownum {
   @include g.grid-rownum;
   cursor: default;

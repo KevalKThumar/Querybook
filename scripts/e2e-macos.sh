@@ -2,10 +2,14 @@
 # End-to-end test of the macOS app through its accessibility tree, with agent-desktop
 # (npm install -g agent-desktop). Drives the real UI on a throwaway database: browse,
 # edit + Write Changes, Revert, the SQL editor, History, integrity check, column resize,
-# column filters (= <> != contains), the cell inspector opening on click, the close
+# column filters (= <> != contains), a 300000-row table (rows on screen fill in after ⌘↓,
+# two filters, a mouse-wheel fling, a resize, a tab switch, a sort and an edit; a view still
+# pages), the cell inspector opening on click, the close
 # prompt, opening any extension (File › Open, Finder, Open With), the Dock icon's recent
-# databases, and encrypt / unlock / change / remove encryption (change and remove need the
-# current password).
+# databases, encrypt / unlock / change / remove encryption (change and remove need the
+# current password), then the Help menu, Settings and About, the one-time update question,
+# the blank-window watchdog (Reload keeps pending changes), a test crash and the report the
+# next launch offers, and that the logs folder holds no paths, keys or data.
 #
 # It takes keyboard focus for about a minute (WebView text fields only take real
 # keystrokes), so don't type while it runs. It quits Querybook at the end. The
@@ -66,10 +70,10 @@ row() {
 type_into() { act --headed type "$1" "$2" || echo "  (couldn't type into $1)"; }
 # Paste SQL into a new SQL tab and run it, once the editor holds it (a run that overtakes the text runs nothing).
 # Typed SQL keeps the app's accessibility busy for 5-9 s after (WebKit rebuilds it per keystroke), and
-# keys pressed meanwhile go missing; a paste is one edit.
+# keys pressed meanwhile go missing; a paste is one edit. Run all is pressed, not ⌘↩: a lost key ran nothing.
 run_sql() {
   key cmd+t; wait_text "Write SQL here"; ad focus "$(ref textfield 'Write SQL here')" >/dev/null
-  type_cell "$1"; key escape; key cmd+return
+  type_cell "$1"; key escape; click button "Run all"   # Escape closes the suggestions
 }
 # The focused text field (the grid's cell editor, the SQL editor): headed `type` can't target the cell
 # editor (no AXFocusedUIElement), and per-key presses drop or double keystrokes, so paste the text over
@@ -163,6 +167,10 @@ INSERT INTO customers VALUES (1,'Ada','ada@example.com',NULL),(2,'Grace','grace@
 INSERT INTO orders VALUES (1,1,50.5),(2,2,250),(3,3,120);
 CREATE TABLE readings (id INTEGER PRIMARY KEY, status INTEGER);
 INSERT INTO readings (status) VALUES (1),(2),(3),(5),(6),(8);
+CREATE TABLE big (id INTEGER PRIMARY KEY, label TEXT, kind TEXT, num INTEGER);
+WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 300000)
+INSERT INTO big SELECT i, printf('item-%06d', i), CASE i % 3 WHEN 0 THEN 'alpha' WHEN 1 THEN 'beta' ELSE 'gamma' END, i % 100 FROM r;
+CREATE VIEW big_v AS SELECT id, label FROM big WHERE id % 7 = 0;
 SQL
 # Databases named like app exports: a plain .Logger and a SQLCipher .Veroval.
 LOGGER=$DIR/shop.Logger VEROVAL=$DIR/shop.Veroval
@@ -237,6 +245,89 @@ row customers; wait_text grace@example.com
 nm=$(filter_field 1)   # id, name, email, notes
 filter_sees "a text filter still means contains" "$nm" "race" "1 row"
 filter_sees "clearing it shows all customers" "$nm" "" "3 rows"
+
+# ── Big table: rows on screen never stay blank (scroll, filters, fling, resize, tab switch, sort, edit) ──
+# "top bottom" of the grid's visible body: below the filter row, above the window's bottom edge.
+grid_span() {
+  local fy fh
+  read -r _ fy _ fh <<<"$(box "$(filter_field 0)")"
+  echo "$((fy + fh)) $(ad list-windows --app Querybook | jq -r '.data[0].bounds | .y + .height | round')"
+}
+# How many `big` labels are drawn in that span. A row whose page hasn't arrived has none.
+labels_on_screen() {
+  local top bottom; read -r top bottom <<<"$(grid_span)"
+  ad snapshot --app Querybook --include-bounds | jq --argjson t "$top" --argjson b "$bottom" \
+    '[.. | objects | select(.role == "statictext" and (.name // "" | startswith("item-"))
+       and (.bounds.y | type) == "number" and .bounds.y >= $t and .bounds.y + .bounds.height <= $b)] | length'
+}
+# filled "what": within about 3 s every row on screen shows its label (slack: status bar, a cut-off last row).
+filled() {
+  local top bottom want got=0; read -r top bottom <<<"$(grid_span)"
+  want=$(( (bottom - top) / 28 - 3 ))
+  for _ in $(seq 8); do got=$(labels_on_screen); [ "$got" -ge "$want" ] && break; sleep 0.4; done
+  [ "$got" -ge "$want" ] && check "$1" ok ok || check "$1" "$got rows with text" "$want or more"
+}
+big_filter() { filter_field "$1"; }   # big's columns: 0 id, 1 label, 2 kind, 3 num
+to_label_column() { focus_grid; key right; }   # from no selection, → lands on column 1
+
+row big; see "big lists its 300000 rows" "300000 rows" 15000
+close_inspector
+filled "the first screen of a 300000-row table is filled"
+to_label_column; key cmd+down; see "⌘↓ shows its last row" item-300000
+filled "…and every row around it"
+key cmd+up; see "⌘↑ shows its first row" item-000001
+
+# Two filters: kind contains beta, num >= 50.
+want=$(q "select count(*) from big where kind like '%beta%' and num >= 50")
+last=$(q "select label from big where kind like '%beta%' and num >= 50 order by id desc limit 1")
+set_filter "$(big_filter 2)" beta
+filter_sees "two filters on a big table: the count matches" "$(big_filter 3)" ">=50" "$want rows"
+to_label_column; key cmd+down; see "with two filters, ⌘↓ shows the last match" "$last"
+filled "…and every row around it"
+# A fast fling up with the mouse wheel: whatever lands on screen fills in.
+read -r top bottom <<<"$(grid_span)"
+wx=$(ad list-windows --app Querybook | jq -r '.data[0].bounds | .x + .width / 3 | round')
+front; for _ in 1 2 3 4 5 6; do ad --headed mouse-wheel --x "$wx" --y "$(( (top + bottom) / 2 ))" --dy 150 >/dev/null; done
+filled "after a mouse-wheel fling with two filters, the rows on screen fill in"
+
+# Filtering while scrolled to the end: the few matches show, from the top.
+set_filter "$(big_filter 2)" ""; set_filter "$(big_filter 3)" ""; wait_text "300000 rows"
+to_label_column; key cmd+down; wait_text item-300000
+filter_sees "filtering at the end of a big table shows the matches" "$(big_filter 1)" "item-00012" "10 rows"
+see "…from the first one" item-000120
+set_filter "$(big_filter 1)" ""; wait_text "300000 rows"
+
+# A tab shown again (it was display:none) keeps its rows.
+to_label_column; key cmd+down; wait_text item-300000
+row customers; wait_text grace@example.com
+row big; see "switching tabs and back keeps big's rows" item-300000
+filled "…all of them filled"
+
+# A taller window fills the new space at the bottom.
+read -r ww wh <<<"$(ad list-windows --app Querybook | jq -r '.data[0].bounds | "\(.width | round) \(.height | round)"')"
+ad resize-window --app Querybook --width "$ww" --height "$((wh + 240))" >/dev/null; sleep 0.8
+filled "a taller window fills the rows at its bottom"
+ad resize-window --app Querybook --width "$ww" --height "$wh" >/dev/null; sleep 0.5
+
+# Sorting while at the end starts at the top of the sorted rows (num 0: ids 100, 200, …).
+# Click num's header until $1 shows: a physical click now and then goes missing, and the next
+# sort shows within a second, so a second click after 3 s can't skip one.
+sort_num() { for _ in 1 2; do tap "$(ref statictext num --exact)"; wait_text "$1" 3000 && return 0; done; return 1; }
+sort_num item-000100; see "a sort at the end of the table shows its first row" item-000100
+sort_num item-000099; sort_num item-000001   # descending (num 99 first), then unsorted
+
+# An edit far down keeps the grid there (only a filter or sort goes back to the top).
+to_label_column; key cmd+down; wait_text item-300000; key return
+focused_is item-300000 && type_cell "edited-last"; key return
+see "an edit at the end of a big table keeps it in view" edited-last
+check "…and waits for Write Changes" "$(q 'select label from big where id = 300000')" item-300000
+click button Revert; see "Revert brings the label back" item-300000
+
+# A view has no row key: it still pages with LIMIT/OFFSET.
+row big_v; see "a big view lists its rows" "42857 rows" 15000
+to_label_column; key cmd+down; see "…and pages to its last one" item-299999
+filled "…with every row on screen filled"
+row customers; wait_text grace@example.com   # the inspector checks below use its rows
 
 # ── Cell inspector opens on click ──
 close_inspector
@@ -405,8 +496,81 @@ click button Encryption; click button "Remove encryption"
 see "removing without the current password is refused" "The current password is wrong"
 check "…and the file stays encrypted" "$(q 'select 1' | grep -c 'not a database')" "1"
 type_into "$(ref textfield '' --state secure)" "$KEY2"   # the first field is the current password
-click button "Remove encryption"; wait_text "Not encrypted" 15000
+click button "Remove encryption"
+wait_text "Not encrypted" 15000 || {   # a key lost in typing gets the same refusal: type it once more
+  echo "  (still encrypted: typing the current password again)"
+  f=$(ref textfield '' --state secure); ad focus "$f" >/dev/null; key cmd+a; key delete; type_into "$f" "$KEY2"
+  click button "Remove encryption"; wait_text "Not encrypted" 15000; }
 check "remove encryption" "$(head -c 15 "$DB") $(q 'pragma integrity_check')" "SQLite format 3 ok"
-
 quit
+
+# ── Help, Settings, About, updates ──
+# The update answer lives in the app's own config folder: keep the user's.
+UPREFS="$HOME/Library/Application Support/com.kevalthumar.querybook/updater.json"
+[ -f "$UPREFS" ] && mv "$UPREFS" "$DIR/updater.json.saved"
+restore_prefs() { if [ -f "$DIR/updater.json.saved" ]; then mv "$DIR/updater.json.saved" "$UPREFS"; else rm -f "$UPREFS"; fi; }
+trap "$(trap -p EXIT | sed -E "s/^trap -- '(.*)' EXIT$/\1/"); restore_prefs" EXIT
+HELPDB=$DIR/help.db
+sqlite3 "$HELPDB" "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes VALUES (1, 'private-note-text');"
+open -a "$APP" "$HELPDB"; wait_text notes 15000
+see "first launch asks once whether to check for updates" "Check for updates automatically?" 15000
+click button "Don't Check" --exact
+check "…Don't Check answers it" "$(wait_gone 'Check for updates automatically?' && echo gone || echo 'still there')" gone
+check "…and the answer is saved" "$(jq -r .auto_check "$UPREFS" 2>/dev/null)" false
+click button Help --exact
+see "the Help button opens its menu" "Crash Reports…"
+click button "Check for Updates…"
+answered=no
+for _ in $(seq 15); do
+  for t in "newest version" "Couldn't check for updates" "is available"; do wait_text "$t" 700 && answered=yes && break 2; done
+done
+check "a manual update check answers" "$answered" yes
+key escape
+click button Help --exact; click button "Keyboard Shortcuts"
+see "…Keyboard Shortcuts lists the shortcuts" "Write changes (when there are any)"
+key escape
+key cmd+/; see "⌘/ opens Keyboard Shortcuts" "Format SQL"; key escape
+key cmd+,; see "⌘, opens Settings" "Appearance"
+see "…with the automatic update switch" "Check for updates automatically"; key escape
+click button Help --exact; click button "About Querybook"
+see "About shows the version" "Version 1."; key escape
+quit
+
+# ── A blank window: the watchdog offers Reload, which keeps pending changes ──
+# Through open, like a user's launch: a binary started from the shell isn't made the active app, and
+# keys then go to whatever is in front. The watchdog waits 20 s in release builds.
+open -a "$APP" --env QUERYBOOK_E2E_NO_READY=1 "$HELPDB"
+wait_text notes 15000
+run_sql "INSERT INTO notes (body) VALUES ('pending-before-reload')"
+see "a change is pending before the reload" "Unsaved changes"
+see "a window that never reports ready gets the watchdog dialog" "didn't finish loading" 40000
+click button "Reload Window" --exact
+see "…Reload Window brings the window back with its changes still pending" "Unsaved changes" 20000
+check "…and nothing was written" "$(sqlite3 "$HELPDB" "select count(*) from notes where body='pending-before-reload'")" 0
+# It fires again after the reload; Close Window goes through the close prompt.
+wait_text "didn't finish loading" 40000; click button "Close Window" --exact
+asked=$(wait_text "Don't Save" 10000 && echo asked || echo "no prompt"); click button "Don't Save" --exact
+for _ in $(seq 20); do pgrep -xq querybook || break; sleep 0.5; done
+check "…Close Window asks about the change, and Don't Save closes it" "$asked $(pgrep -xq querybook && echo running || echo closed)" "asked closed"
+
+# ── A crash: the next launch offers the report ──
+QUERYBOOK_E2E_CRASH=backend "$APP/Contents/MacOS/querybook" "$HELPDB" >/dev/null 2>&1 &
+for _ in $(seq 30); do pgrep -xq querybook && break; sleep 0.3; done   # started (a check before exec would pass falsely)
+for _ in $(seq 40); do pgrep -xq querybook || break; sleep 0.3; done
+check "the test crash ends the app" "$(pgrep -xq querybook && echo running || echo ended)" ended
+# macOS's own "quit unexpectedly" reporter may come up too; close it.
+ad close-app "Problem Reporter" >/dev/null 2>&1
+open -a "$APP" "$HELPDB"; wait_text notes 15000
+see "the next launch says Querybook quit unexpectedly" "Querybook quit unexpectedly" 15000
+click button "View Report" --exact
+see "…View Report shows the crash" "E2E test crash" 10000
+printf '' | pbcopy; click button Copy; sleep 0.8
+check "…Copy puts the whole report on the clipboard" "$(pbpaste | grep -c -e 'Kind: BackendPanic' -e 'Backtrace:')" 2
+key escape
+quit
+
+# Nothing private in the logs folder: no paths, passwords, or data from the databases.
+LOGS="$HOME/Library/Logs/com.kevalthumar.querybook"
+leaks=$(grep -rlF -e "$DIR" -e "$KEY" -e "$KEY2" -e private-note-text -e pending-before-reload "$LOGS" 2>/dev/null | tr '\n' ' ')
+check "crash reports and the log hold no paths, keys or data" "$leaks" ""
 echo; [ "$FAILS" -eq 0 ] && echo "All checks passed." || { echo "$FAILS check(s) failed."; exit 1; }

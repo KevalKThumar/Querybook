@@ -23,6 +23,8 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use shared::copy::{insert_sql, to_tsv};
 use shared::Cell;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
 
 use super::grid_view::grid_view;
 use crate::database::database_constant::{
@@ -144,6 +146,40 @@ pub fn Grid(
             tall.set(BTreeMap::new());
             width_names.set_value(names);
         }
+    });
+
+    // ── Scroll state ── read back from the scroller whenever it may have moved without a
+    // scroll event, so the rendered rows always match what's on screen. `try_`: a late
+    // callback can outlive the grid.
+    let sync = move || {
+        if let Some(el) = scroller.try_get_untracked().flatten() {
+            let _ = scroll_top.try_set(el.scroll_top() as f64);
+            let _ = viewport.try_set(el.client_height() as f64);
+        }
+    };
+    // The pane resizes on its own: window, SQL splitter, or a tab shown again after
+    // display:none (which can also reset its scroll).
+    scroller.on_load(move |el| {
+        let on_resize = Closure::<dyn Fn()>::new(sync);
+        if let Ok(observer) = web_sys::ResizeObserver::new(on_resize.as_ref().unchecked_ref()) {
+            observer.observe(&el);
+        }
+        // ponytail: never removed, like theme_service's listener; the observer goes with the element.
+        on_resize.forget();
+    });
+    // Fewer rows: the browser clamps the scroll, maybe without an event. Re-read once laid out.
+    Effect::new(move |_| {
+        body_height.track();
+        request_animation_frame(sync);
+    });
+    // A new filter or sort starts at the top; the old spot may be past its last row.
+    Effect::new(move |_| {
+        filters.track();
+        sort.track();
+        if let Some(el) = scroller.get_untracked() {
+            el.set_scroll_top(0);
+        }
+        scroll_top.set(0.0);
     });
 
     // Rows worth rendering.

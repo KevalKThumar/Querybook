@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rusqlite::fallible_iterator::FallibleIterator;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Batch, Connection, ErrorCode, InterruptHandle, Statement, params_from_iter};
 use shared::history::HistoryPage;
@@ -23,6 +24,17 @@ use crate::history::{Journal, Store};
 /// Max rows one query returns to the UI.
 // ponytail: fixed cap; the grid pages with LIMIT/OFFSET so only the SQL editor hits it.
 pub const ROW_CAP: usize = 5_000;
+
+/// Most row keys one grid keeps (`Session::build_keys`); bigger results page with LIMIT/OFFSET.
+// ponytail: ~32 B per key, so up to ~64 MB per open grid; keep rowids as i64 if that ever matters.
+pub const KEYSET_CAP: usize = 2_000_000;
+
+/// One grid's row keys, in grid order, flattened (`width` values per row).
+struct Keyset {
+    generation: u32,
+    width: usize,
+    keys: Vec<Value>,
+}
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -131,6 +143,23 @@ pub fn query(conn: &Connection, sql: &str, params: &[Cell]) -> Result<ResultSet,
     collect(&mut stmt, values(params)?, ROW_CAP)
 }
 
+/// Every row of `sql`, flattened, with its width; None when it has more than `cap` rows.
+fn read_keys(conn: &Connection, sql: &str, params: &[Cell], cap: usize) -> Result<Option<(usize, Vec<Value>)>, AppError> {
+    let mut stmt = conn.prepare(sql).map_err(sql_err)?;
+    let width = stmt.column_count();
+    let mut rows = stmt.query(params_from_iter(values(params)?)).map_err(sql_err)?;
+    let mut keys = Vec::new();
+    while let Some(row) = rows.next().map_err(sql_err)? {
+        if keys.len() == cap * width {
+            return Ok(None);
+        }
+        for i in 0..width {
+            keys.push(row.get::<_, Value>(i).map_err(sql_err)?);
+        }
+    }
+    Ok(Some((width, keys)))
+}
+
 pub fn execute(conn: &Connection, sql: &str, params: &[Cell]) -> Result<ExecOutcome, AppError> {
     let affected = conn.execute(sql, params_from_iter(values(params)?)).map_err(sql_err)? as u64;
     Ok(ExecOutcome { affected, in_txn: !conn.is_autocommit() })
@@ -139,19 +168,51 @@ pub fn execute(conn: &Connection, sql: &str, params: &[Cell]) -> Result<ExecOutc
 /// [`Session::exec_script`] on a bare connection, without the change history.
 #[cfg(test)]
 pub fn exec_script(conn: &Connection, sql: &str) -> ScriptOutcome {
-    run_script(conn, sql, false, None)
+    run_script(conn, sql, None, None)
 }
 
-/// [`Session::exec_import`] on a bare connection, without the change history.
-#[cfg(test)]
-pub fn exec_import(conn: &Connection, sql: &str) -> ScriptOutcome {
-    run_script(conn, sql, true, None)
+/// What Import SQL's authorizer turned down in the statement being prepared,
+/// for the error message ("PRAGMA rekey", "ATTACH"…).
+#[derive(Clone, Default)]
+struct Refused(Arc<Mutex<Option<String>>>);
+
+impl Refused {
+    fn message(what: &str) -> String {
+        format!("Import SQL doesn't run {what}. Remove it from the script, or run it yourself in the SQL editor.")
+    }
+}
+
+/// The authorizer an imported script runs under. A `.sql` file can come from
+/// anyone, so it may change this database's tables and rows (which wait for
+/// Write Changes) and nothing else: no other files (ATTACH), no PRAGMA that
+/// re-keys the database or changes how its file is stored, no extensions.
+fn import_authorizer(refused: Refused) -> impl FnMut(AuthContext<'_>) -> Authorization + Send + 'static {
+    const FUNCTIONS: [&str; 2] = ["load_extension", "sqlcipher_export"];
+    move |ctx| {
+        let what = match ctx.action {
+            AuthAction::Attach { .. } => "ATTACH".to_string(),
+            AuthAction::Detach { .. } => "DETACH".to_string(),
+            AuthAction::Pragma { pragma_name, pragma_value }
+                if !sql::import_allows_pragma(pragma_name, pragma_value.is_some()) =>
+            {
+                format!("PRAGMA {pragma_name}")
+            }
+            AuthAction::Function { function_name } if FUNCTIONS.iter().any(|f| f.eq_ignore_ascii_case(function_name)) => {
+                format!("{function_name}()")
+            }
+            _ => return Authorization::Allow,
+        };
+        *lock(&refused.0) = Some(what);
+        Authorization::Deny
+    }
 }
 
 /// Run every statement in `sql`; keep the rows of the last one that returns columns.
-/// `import`: the script's own BEGIN / COMMIT join the pending changes (Import SQL).
+/// `import`: Import SQL. The script's own BEGIN / COMMIT join the pending
+/// changes, and statements that could end them or reach outside this database
+/// are refused (the caller installs [`import_authorizer`] for the rest).
 /// `journal` records what each statement changes, for the change history.
-fn run_script(conn: &Connection, sql: &str, import: bool, journal: Option<&Journal>) -> ScriptOutcome {
+fn run_script(conn: &Connection, sql: &str, import: Option<&Refused>, journal: Option<&Journal>) -> ScriptOutcome {
     let start = Instant::now();
     let before = conn.total_changes();
     let mut out = ScriptOutcome::default();
@@ -161,7 +222,10 @@ fn run_script(conn: &Connection, sql: &str, import: bool, journal: Option<&Journ
             None => Ok(false),
             Some(mut st) => {
                 let text = st.expanded_sql().unwrap_or_default();
-                if import {
+                if import.is_some() {
+                    if let Some(keyword) = sql::import_refuses(&text) {
+                        return Err(invalid(Refused::message(&format!("{keyword} statements"))));
+                    }
                     if sql::is_txn_end(&text) {
                         return Ok(true);
                     }
@@ -189,7 +253,9 @@ fn run_script(conn: &Connection, sql: &str, import: bool, journal: Option<&Journ
             Ok(true) => out.statements += 1,
             Ok(false) => break,
             Err(e) => {
-                out.error = Some(format!("Statement {}: {}", out.statements + 1, e.message));
+                // "not authorized" says nothing; name what the authorizer turned down.
+                let refused = import.and_then(|r| lock(&r.0).take()).map(|what| Refused::message(&what));
+                out.error = Some(format!("Statement {}: {}", out.statements + 1, refused.unwrap_or(e.message)));
                 break;
             }
         }
@@ -249,6 +315,8 @@ pub struct Session {
     journal: Journal,
     /// Where this database's saves are kept (None: not recorded).
     history: Option<Store>,
+    /// Row keys per open data grid (its slot), so pages are index lookups, not scans.
+    keysets: Mutex<HashMap<u32, Keyset>>,
 }
 
 impl Session {
@@ -260,6 +328,7 @@ impl Session {
             key: Mutex::new(None),
             journal: Journal::default(),
             history: None,
+            keysets: Mutex::new(HashMap::new()),
         }
     }
 
@@ -282,6 +351,7 @@ impl Session {
             kind: self.path.as_deref().map_or(FileKind::New, file_kind),
             connected,
             encrypted: lock(&self.key).is_some(),
+            pending: self.has_pending(),
         }
     }
 
@@ -328,7 +398,7 @@ impl Session {
     /// first statement that writes opens the pending savepoint, so it waits for
     /// Write Changes like any grid edit. A COMMIT typed in the script is a save.
     pub fn exec_script(&self, sql: &str) -> Result<ScriptOutcome, AppError> {
-        let out = self.with_conn(|c| Ok(run_script(c, sql, false, Some(&self.journal))));
+        let out = self.with_conn(|c| Ok(run_script(c, sql, None, Some(&self.journal))));
         self.store_saves();
         out
     }
@@ -336,10 +406,20 @@ impl Session {
     /// Run a `.sql` file (Import SQL). The script's own `BEGIN … COMMIT` joins
     /// the pending changes: BEGIN opens the savepoint and COMMIT / END leave it
     /// open, so nothing reaches the file until the user writes the changes.
+    /// The file may not be the user's own, so it runs under [`import_authorizer`].
     pub fn exec_import(&self, sql: &str) -> Result<ScriptOutcome, AppError> {
-        let out = self.with_conn(|c| Ok(run_script(c, sql, true, Some(&self.journal))));
+        let out = {
+            let mut guard = lock(&self.conn);
+            let conn = guard.as_mut().ok_or_else(no_db)?;
+            let refused = Refused::default();
+            conn.authorizer(Some(import_authorizer(refused.clone()))).map_err(sql_err)?;
+            let out = run_script(conn, sql, Some(&refused), Some(&self.journal));
+            // Only the import is restricted: the grid and the SQL editor run what the user asks.
+            conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>).map_err(sql_err)?;
+            out
+        };
         self.store_saves();
-        out
+        Ok(out)
     }
 
     /// Write the pending changes to the file (COMMIT), if there are any:
@@ -366,7 +446,7 @@ impl Session {
         let key = lock(&self.key).clone();
         for entry in &saves {
             if let Err(e) = store.append(key.as_ref(), entry) {
-                eprintln!("history: couldn't keep a save: {}", e.message);
+                crate::applog::warn(&format!("history: couldn't keep a save ({:?})", e.kind));
             }
         }
     }
@@ -396,6 +476,49 @@ impl Session {
         if let Some(h) = lock(&self.interrupt).as_ref() {
             h.interrupt();
         }
+    }
+
+    /// Run `sql` (from `sql::select_keys`) and keep its keys as grid `slot`'s list, unless
+    /// the slot already holds a newer generation. Returns the row count, or None when the
+    /// list would pass KEYSET_CAP (the grid then pages with LIMIT/OFFSET).
+    pub fn build_keys(&self, slot: u32, generation: u32, sql: &str, params: &[Cell]) -> Result<Option<usize>, AppError> {
+        let read = self.with_conn(|c| read_keys(c, sql, params, KEYSET_CAP))?;
+        let mut sets = lock(&self.keysets);
+        if sets.get(&slot).is_some_and(|k| k.generation > generation) {
+            return Ok(None); // a newer list already landed; the grid drops this answer
+        }
+        Ok(match read {
+            Some((width, keys)) => {
+                let n = keys.len().checked_div(width).unwrap_or(0);
+                sets.insert(slot, Keyset { generation, width, keys });
+                Some(n)
+            }
+            None => {
+                sets.remove(&slot);
+                None
+            }
+        })
+    }
+
+    /// Rows `offset..offset + n` of grid `slot`'s key list, read with `sql` (from
+    /// `sql::select_by_keys`). Empty when that list is gone or from another generation:
+    /// the grid has moved on by then.
+    pub fn page_by_keys(&self, slot: u32, generation: u32, sql: &str, offset: usize, n: usize) -> Result<ResultSet, AppError> {
+        let keys = match lock(&self.keysets).get(&slot) {
+            Some(k) if k.generation == generation => {
+                let at = |row: usize| (row * k.width).min(k.keys.len());
+                k.keys[at(offset)..at(offset + n)].to_vec()
+            }
+            _ => return Ok(ResultSet::default()),
+        };
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(sql).map_err(sql_err)?;
+            collect(&mut stmt, keys, ROW_CAP)
+        })
+    }
+
+    pub fn drop_keys(&self, slot: u32) {
+        lock(&self.keysets).remove(&slot);
     }
 
     /// Encrypt, re-key or decrypt (key = None) via `sqlcipher_export` into a temp
@@ -496,6 +619,15 @@ impl Registry {
     pub fn find_path(&self, path: &Path) -> Option<String> {
         lock(&self.0).iter().find(|(_, s)| s.path.as_deref() == Some(path)).map(|(l, _)| l.clone())
     }
+
+    /// File name of a database with changes waiting to be written, if any window has some.
+    /// Installing an update waits for these: it closes the app, and nothing is saved without asking.
+    pub fn pending_name(&self) -> Option<String> {
+        let sessions: Vec<Arc<Session>> = lock(&self.0).values().cloned().collect();
+        sessions.iter().find(|s| s.has_pending()).map(|s| {
+            s.path.as_deref().and_then(Path::file_name).map_or("A database".into(), |n| n.to_string_lossy().into_owned())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -554,6 +686,76 @@ pub mod tests {
         assert_eq!(file_kind(&dir.join("plain.db")), FileKind::Plain);
     }
 
+    /// What SQLite plans for `sql` (the detail column of EXPLAIN QUERY PLAN).
+    fn plan(s: &Session, sql: &str, params: Vec<Value>) -> Vec<String> {
+        s.with_conn(|c| {
+            let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).map_err(sql_err)?;
+            let rows = st.query_map(params_from_iter(params), |r| r.get::<_, String>(3)).map_err(sql_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn key_lists_page_in_grid_order() {
+        use shared::sql::{RowKey, select_by_keys, select_keys, select_page};
+        let s = Session::new(Some(tmp_dir("keys").join("k.db")));
+        s.connect(None).unwrap();
+        s.with_conn(|c| {
+            c.execute_batch(
+                "CREATE TABLE t(name TEXT, n INTEGER);
+                 WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 10)
+                 INSERT INTO t SELECT 'row' || i, i % 3 FROM r;
+                 CREATE TABLE w(a TEXT, b INTEGER, v TEXT, PRIMARY KEY (a, b)) WITHOUT ROWID;
+                 INSERT INTO w VALUES ('x', 2, 'x2'), ('x', 1, 'x1'), ('y', 1, 'y1');",
+            )
+            .map_err(sql_err)
+        })
+        .unwrap();
+
+        // n > 0 keeps rows 1,2,4,5,7,8,10; n DESC then rowid: 2,5,8,1,4,7,10.
+        let filters = vec![("name".to_string(), "row".to_string()), ("n".to_string(), ">0".to_string())];
+        let sort = ("n".to_string(), true);
+        let (keys_sql, params) = select_keys("t", &RowKey::Rowid, Some(&sort), &filters);
+        assert_eq!(s.build_keys(1, 5, &keys_sql, &params).unwrap(), Some(7));
+        let page_sql = select_by_keys("t", &RowKey::Rowid, 3);
+        let page = s.page_by_keys(1, 5, &page_sql, 2, 3).unwrap();
+        let names: Vec<String> = page.rows.iter().map(|r| r[1].display()).collect();
+        assert_eq!(names, ["row8", "row1", "row4"]);
+        // Same rows and shape as the LIMIT/OFFSET page.
+        let (offset_sql, offset_params) = select_page("t", &RowKey::Rowid, Some(&sort), &filters, 3, 2);
+        let by_offset = s.with_conn(|c| query(c, &offset_sql, &offset_params)).unwrap();
+        assert_eq!((&page.columns[1..], &page.rows), (&by_offset.columns[1..], &by_offset.rows));
+        // The last page is short; n = 0 still brings the column names.
+        assert_eq!(s.page_by_keys(1, 5, &select_by_keys("t", &RowKey::Rowid, 1), 6, 1).unwrap().rows[0][1].display(), "row10");
+        assert_eq!(s.page_by_keys(1, 5, &select_by_keys("t", &RowKey::Rowid, 0), 7, 0).unwrap().columns[1..], ["name", "n"]);
+
+        // A late answer from an older generation neither replaces the list nor reads it.
+        assert_eq!(s.build_keys(1, 4, "SELECT _rowid_ FROM t", &[]).unwrap(), None);
+        assert_eq!(s.page_by_keys(1, 5, &page_sql, 0, 3).unwrap().rows.len(), 3);
+        assert!(s.page_by_keys(1, 4, &page_sql, 0, 3).unwrap().rows.is_empty());
+        // Over the cap: no list.
+        assert_eq!(s.with_conn(|c| read_keys(c, "SELECT _rowid_ FROM t", &[], 9)).unwrap(), None);
+        assert_eq!(s.with_conn(|c| read_keys(c, "SELECT _rowid_ FROM t", &[], 10)).unwrap().map(|(w, k)| (w, k.len())), Some((1, 10)));
+
+        // Each key is one index lookup, never a scan of the table.
+        let p = plan(&s, &page_sql, vec![Value::Integer(1); 3]);
+        assert!(p.iter().any(|d| d.starts_with("SEARCH t")) && !p.iter().any(|d| d.starts_with("SCAN t")), "{p:?}");
+
+        // WITHOUT ROWID table: its primary key.
+        let pk = RowKey::Pk(vec!["a".into(), "b".into()]);
+        let (keys_sql, params) = select_keys("w", &pk, None, &[]);
+        assert_eq!(s.build_keys(2, 1, &keys_sql, &params).unwrap(), Some(3));
+        let rows = s.page_by_keys(2, 1, &select_by_keys("w", &pk, 3), 0, 3).unwrap().rows;
+        assert_eq!(rows.iter().map(|r| r[2].display()).collect::<Vec<_>>(), ["x", "x", "y"]);
+        assert_eq!(rows.iter().map(|r| r[4].display()).collect::<Vec<_>>(), ["x1", "x2", "y1"]);
+        let p = plan(&s, &select_by_keys("w", &pk, 1), vec![Value::Text("x".into()), Value::Integer(1)]);
+        assert!(p.iter().any(|d| d.starts_with("SEARCH t USING PRIMARY KEY")) && !p.iter().any(|d| d.starts_with("SCAN t")), "{p:?}");
+
+        s.drop_keys(1);
+        assert!(s.page_by_keys(1, 5, &page_sql, 0, 3).unwrap().rows.is_empty());
+    }
+
     #[test]
     fn set_encryption_round_trip() {
         let path = tmp_dir("rekey").join("r.db");
@@ -595,6 +797,8 @@ pub mod tests {
         // refuses while changes are pending
         s.with_conn(|c| c.execute_batch("SAVEPOINT querybook; INSERT INTO t VALUES (4);").map_err(sql_err)).unwrap();
         assert!(s.has_pending());
+        // a reloaded window learns about them from the session info
+        assert!(s.info().pending);
         assert_eq!(s.set_encryption("", Some(pw("x"))).unwrap_err().kind, ErrorKind::Invalid);
     }
 
@@ -672,7 +876,7 @@ pub mod tests {
         let path = tmp_dir("import").join("i.db");
         let s = Session::new(Some(path.clone()));
         s.connect(None).unwrap();
-        let import = |sql: &str| s.with_conn(|c| Ok(exec_import(c, sql))).unwrap();
+        let import = |sql: &str| s.exec_import(sql).unwrap();
         let other = open_conn(&path, None).unwrap();
         let rows = |c: &Connection| c.query_row("SELECT count(*) FROM sqlite_master WHERE name = 't'", [], |r| r.get::<_, i64>(0)).unwrap();
 
@@ -690,10 +894,31 @@ pub mod tests {
         assert_eq!(rows(&other), 1);
         assert_eq!(count(&other), 2);
 
+        // A script may only change this database's tables and rows.
+        let refused = |sql: &str, what: &str| {
+            let err = import(sql).error.unwrap_or_default();
+            assert!(err.contains(&format!("Import SQL doesn't run {what}")), "{sql}: {err}");
+        };
+        // ATTACH is turned down by the authorizer as it's prepared, before the keyword check.
+        refused("INSERT INTO t VALUES (9); ATTACH DATABASE 'x.db' AS a;", "ATTACH.");
+        refused("ROLLBACK", "ROLLBACK statements");
+        refused("VACUUM", "VACUUM statements");
+        refused("PRAGMA journal_mode = DELETE", "PRAGMA journal_mode");
+        refused("PRAGMA rekey = 'x'", "PRAGMA rekey");
+        refused("SELECT load_extension('x')", "load_extension()");
+        // The refused statements left the pending row (9) alone, and nothing reached the file.
+        assert!(s.has_pending());
+        assert_eq!(count(&other), 2);
+        s.write_pending().unwrap();
+        assert_eq!(count(&other), 3);
+
         // The SQL editor still runs a typed COMMIT as written.
         let out = s.with_conn(|c| Ok(exec_script(c, "BEGIN; INSERT INTO t VALUES (3); COMMIT;"))).unwrap();
         assert!(out.error.is_none() && !out.in_txn);
-        assert_eq!(count(&other), 3);
+        assert_eq!(count(&other), 4);
+        // …and isn't held to the import's limits.
+        let out = s.exec_script("PRAGMA journal_mode").unwrap();
+        assert!(out.error.is_none(), "{:?}", out.error);
     }
 
     #[test]
