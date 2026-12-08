@@ -163,105 +163,113 @@ pub fn grid_view(
                     <For
                         each=move || visible.get()
                         key=|i| *i
-                        children=move |i| view! {
-                            <div
-                                class="qgrid-row"
-                                class:picked=move || selection.with(|s| s.has_row(i))
-                                style:top=move || px(top_of.run(i))
-                                style:height=move || px(height_of.run(i))
-                            >
+                        children=move |i| {
+                            // Its page hasn't arrived yet.
+                            let loading = Memo::new(move |_| cell_at.run((i, 0)).is_none());
+                            view! {
                                 <div
-                                    class="qgrid-rownum"
-                                    on:mousedown=move |ev| on_row_down.run((i, ev.shift_key(), ev.meta_key() || ev.ctrl_key(), ev.button() == 2))
-                                    on:mouseenter=move |_| on_row_enter.run(i)
-                                    on:contextmenu=move |ev| {
-                                        ev.prevent_default();
-                                        on_context.run((GridMenu::Rows, ev.client_x() as f64, ev.client_y() as f64));
-                                    }
+                                    class="qgrid-row"
+                                    class:loading=move || loading.get()
+                                    class:picked=move || selection.with(|s| s.has_row(i))
+                                    style:top=move || px(top_of.run(i))
+                                    style:height=move || px(height_of.run(i))
                                 >
-                                    {i + 1}
-                                </div>
-                                <For
-                                    each=column_indexes
-                                    key=|c| *c
-                                    children=move |c| {
-                                        let cell = move || cell_at.run((i, c));
-                                        let is_editing = move || editing.get() == Some((i, c));
-                                        // A link button on non-NULL foreign-key values.
-                                        let followable = move || {
-                                            on_follow_fk.is_some()
-                                                && fk_target(c).is_some()
-                                                && matches!(cell(), Some(Cell::Int(_) | Cell::Real(_) | Cell::Text(_)))
-                                        };
-                                        view! {
-                                            <div
-                                                class="qgrid-cell"
-                                                style:width=column_width(c)
-                                                class:selected=move || selection.with(|s| s.has_cell(i, c) && !s.has_row(i))
-                                                class:focus=move || selection.with(|s| matches!(s, GridSelection::Cells { focus, .. } if *focus == (i, c)))
-                                                class:null=move || matches!(cell(), Some(Cell::Null))
-                                                class:blob=move || matches!(cell(), Some(Cell::Blob(_)))
-                                                class:numeric=move || matches!(cell(), Some(Cell::Int(_) | Cell::Real(_)))
-                                                on:mousedown=move |ev| on_cell_down.run((i, c, ev.shift_key(), ev.button() == 2))
-                                                on:mouseenter=move |_| on_cell_enter.run((i, c))
-                                                on:dblclick=move |_| on_start_edit.run((i, c))
-                                                on:contextmenu=move |ev| {
-                                                    ev.prevent_default();
-                                                    on_context.run((GridMenu::Cells, ev.client_x() as f64, ev.client_y() as f64));
-                                                }
-                                            >
-                                                <Show
-                                                    when=is_editing
-                                                    fallback=move || view! {
-                                                        <span class="qgrid-text">{move || cell().map(|v| v.display()).unwrap_or_default()}</span>
-                                                        <Show when=followable fallback=|| ()>
-                                                            <button
-                                                                class="qgrid-follow"
-                                                                title=move || format!("Go to {}", fk_target(c).unwrap_or_default())
-                                                                on:mousedown=move |ev| ev.stop_propagation()
-                                                                on:click=move |ev| {
-                                                                    ev.stop_propagation();
-                                                                    if let Some(on_follow) = on_follow_fk {
-                                                                        on_follow.run((i, c));
-                                                                    }
-                                                                }
-                                                            >
-                                                                <i class="bi bi-arrow-right-short"></i>
-                                                            </button>
-                                                        </Show>
+                                    <div
+                                        class="qgrid-rownum"
+                                        on:mousedown=move |ev| on_row_down.run((i, ev.shift_key(), ev.meta_key() || ev.ctrl_key(), ev.button() == 2))
+                                        on:mouseenter=move |_| on_row_enter.run(i)
+                                        on:contextmenu=move |ev| {
+                                            ev.prevent_default();
+                                            on_context.run((GridMenu::Rows, ev.client_x() as f64, ev.client_y() as f64));
+                                        }
+                                    >
+                                        {i + 1}
+                                    </div>
+                                    <For
+                                        each=column_indexes
+                                        key=|c| *c
+                                        children=move |c| {
+                                            // One read of the page data per cell: a page landing elsewhere
+                                            // leaves this cell's closures (and DOM) alone.
+                                            let value = Memo::new(move |_| cell_at.run((i, c)));
+                                            let cell = move || value.get();
+                                            let is_editing = move || editing.get() == Some((i, c));
+                                            // A link button on non-NULL foreign-key values.
+                                            let followable = move || {
+                                                on_follow_fk.is_some()
+                                                    && fk_target(c).is_some()
+                                                    && matches!(cell(), Some(Cell::Int(_) | Cell::Real(_) | Cell::Text(_)))
+                                            };
+                                            view! {
+                                                <div
+                                                    class="qgrid-cell"
+                                                    style:width=column_width(c)
+                                                    class:selected=move || selection.with(|s| s.has_cell(i, c) && !s.has_row(i))
+                                                    class:focus=move || selection.with(|s| matches!(s, GridSelection::Cells { focus, .. } if *focus == (i, c)))
+                                                    class:null=move || matches!(cell(), Some(Cell::Null))
+                                                    class:blob=move || matches!(cell(), Some(Cell::Blob(_)))
+                                                    class:numeric=move || matches!(cell(), Some(Cell::Int(_) | Cell::Real(_)))
+                                                    on:mousedown=move |ev| on_cell_down.run((i, c, ev.shift_key(), ev.button() == 2))
+                                                    on:mouseenter=move |_| on_cell_enter.run((i, c))
+                                                    on:dblclick=move |_| on_start_edit.run((i, c))
+                                                    on:contextmenu=move |ev| {
+                                                        ev.prevent_default();
+                                                        on_context.run((GridMenu::Cells, ev.client_x() as f64, ev.client_y() as f64));
                                                     }
                                                 >
-                                                    {
-                                                        let input = NodeRef::<Input>::new();
-                                                        input.on_load(|el| {
-                                                            let _ = el.focus();
-                                                            el.select();
-                                                        });
-                                                        view! {
-                                                            <input
-                                                                node_ref=input
-                                                                class="qgrid-edit"
-                                                                prop:value=move || edit_value.get_untracked()
-                                                                on:input=move |ev| edit_value.set(event_target_value(&ev))
-                                                                on:mousedown=move |ev| ev.stop_propagation()
-                                                                on:keydown=move |ev| {
-                                                                    ev.stop_propagation();
-                                                                    match ev.key().as_str() {
-                                                                        "Enter" => on_commit_edit.run(true),
-                                                                        "Escape" => on_cancel_edit.run(()),
-                                                                        _ => {}
+                                                    <Show
+                                                        when=is_editing
+                                                        fallback=move || view! {
+                                                            <span class="qgrid-text">{move || cell().map(|v| v.display()).unwrap_or_default()}</span>
+                                                            <Show when=followable fallback=|| ()>
+                                                                <button
+                                                                    class="qgrid-follow"
+                                                                    title=move || format!("Go to {}", fk_target(c).unwrap_or_default())
+                                                                    on:mousedown=move |ev| ev.stop_propagation()
+                                                                    on:click=move |ev| {
+                                                                        ev.stop_propagation();
+                                                                        if let Some(on_follow) = on_follow_fk {
+                                                                            on_follow.run((i, c));
+                                                                        }
                                                                     }
-                                                                }
-                                                                on:blur=move |_| on_commit_edit.run(false)
-                                                            />
+                                                                >
+                                                                    <i class="bi bi-arrow-right-short"></i>
+                                                                </button>
+                                                            </Show>
                                                         }
-                                                    }
-                                                </Show>
-                                            </div>
+                                                    >
+                                                        {
+                                                            let input = NodeRef::<Input>::new();
+                                                            input.on_load(|el| {
+                                                                let _ = el.focus();
+                                                                el.select();
+                                                            });
+                                                            view! {
+                                                                <input
+                                                                    node_ref=input
+                                                                    class="qgrid-edit"
+                                                                    prop:value=move || edit_value.get_untracked()
+                                                                    on:input=move |ev| edit_value.set(event_target_value(&ev))
+                                                                    on:mousedown=move |ev| ev.stop_propagation()
+                                                                    on:keydown=move |ev| {
+                                                                        ev.stop_propagation();
+                                                                        match ev.key().as_str() {
+                                                                            "Enter" => on_commit_edit.run(true),
+                                                                            "Escape" => on_cancel_edit.run(()),
+                                                                            _ => {}
+                                                                        }
+                                                                    }
+                                                                    on:blur=move |_| on_commit_edit.run(false)
+                                                                />
+                                                            }
+                                                        }
+                                                    </Show>
+                                                </div>
+                                            }
                                         }
-                                    }
-                                />
-                            </div>
+                                    />
+                                </div>
+                            }
                         }
                     />
                 </div>

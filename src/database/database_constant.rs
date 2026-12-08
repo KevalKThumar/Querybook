@@ -11,6 +11,9 @@ pub const CMD_OPEN_DIALOG: &str = "open_dialog";
 pub const CMD_OPEN_PATH: &str = "open_path";
 pub const CMD_CONNECT: &str = "connect";
 pub const CMD_QUERY: &str = "query";
+pub const CMD_BUILD_KEYS: &str = "build_keys";
+pub const CMD_PAGE_BY_KEYS: &str = "page_by_keys";
+pub const CMD_DROP_KEYS: &str = "drop_keys";
 pub const CMD_EXECUTE: &str = "execute";
 pub const CMD_EXEC_SCRIPT: &str = "exec_script";
 pub const CMD_WRITE_CHANGES: &str = "write_changes";
@@ -94,10 +97,10 @@ pub const MODIFYING_KEYWORDS: [&str; 20] = [
 pub const ROW_HEIGHT: f64 = 28.0;
 pub const COLUMN_WIDTH: f64 = 180.0;
 pub const ROWNUM_WIDTH: f64 = 56.0;
-/// Rows fetched per LIMIT/OFFSET page while scrolling.
+/// Rows fetched per page while scrolling (by row key, or LIMIT/OFFSET for views).
 pub const CHUNK_ROWS: usize = 200;
 /// Extra rows rendered above/below the viewport.
-pub const OVERSCAN_ROWS: usize = 10;
+pub const OVERSCAN_ROWS: usize = 20;
 /// "Adjust rows to contents": text metrics used to estimate wrapped lines.
 pub const GRID_LINE_HEIGHT: f64 = 17.0;
 pub const GRID_CHAR_WIDTH: f64 = 7.0;

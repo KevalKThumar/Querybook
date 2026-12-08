@@ -240,6 +240,17 @@ pub struct ForeignKey {
     pub target: String,
 }
 
+/// How a data grid reads its pages since its last reset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Paging {
+    /// Waiting for the key list (or the row count): no pages yet.
+    Building,
+    /// By row key (`sql::select_by_keys`): index lookups.
+    Keys,
+    /// LIMIT/OFFSET: views, and tables with more rows than the backend's key-list cap.
+    Offset,
+}
+
 /// How the cell inspector shows a value.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum InspectMode {
@@ -284,6 +295,28 @@ pub struct EncryptionRequest<'a> {
 pub struct SqlRequest<'a> {
     pub sql: &'a str,
     pub params: &'a [Cell],
+}
+
+#[derive(Serialize)]
+pub struct BuildKeysRequest<'a> {
+    pub slot: u32,
+    pub generation: u32,
+    pub sql: &'a str,
+    pub params: &'a [Cell],
+}
+
+#[derive(Serialize)]
+pub struct PageByKeysRequest<'a> {
+    pub slot: u32,
+    pub generation: u32,
+    pub sql: &'a str,
+    pub offset: usize,
+    pub n: usize,
+}
+
+#[derive(Serialize)]
+pub struct SlotRequest {
+    pub slot: u32,
 }
 
 #[derive(Serialize)]

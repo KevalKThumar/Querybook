@@ -2,7 +2,7 @@
 
 All notable changes to Querybook are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
-## [1.2.0] — Unreleased
+## [1.2.0] — 2026-12-08
 
 ### Added
 - **Help** button in the toolbar and on the Welcome screen: Keyboard Shortcuts (⌘/ or Ctrl+/), Settings (⌘, or Ctrl+,), Report a Problem, Crash Reports, Open Logs Folder, Querybook on GitHub and About.
@@ -13,6 +13,7 @@ All notable changes to Querybook are listed here. Versions follow [Semantic Vers
 
 ### Fixed
 - A window that reloads (for example after the recovery above) shows its unwritten changes again: the unsaved badge, Write / Revert and the close prompt come back.
+- Big tables, especially with several column filters, no longer show blank rows while you scroll. The rows a filter or sort finds are listed once, then each page is read by row key instead of scanning the table again, one page at a time with the rows on screen first. Rows still loading show a grey bar. The grid also fills the window after a resize or a tab switch, and a new filter or sort starts at the top.
 
 ### Security
 - Import SQL runs a script under a SQLite authorizer: it may change this database's tables and rows, which wait for Write Changes, and nothing else. ATTACH, re-keying, file-level PRAGMAs, VACUUM, savepoint control, `load_extension()` and `sqlcipher_export()` are refused with a message naming the statement.
@@ -97,6 +98,7 @@ First public release, for macOS on Apple Silicon.
 - Database tab: file facts, the foreign-key enforcement switch, and integrity, quick and foreign-key checks, optimize and VACUUM.
 - Light, dark and system themes.
 
+[1.2.0]: https://github.com/KevalKThumar/Querybook/releases/tag/v1.2.0
 [1.1.3]: https://github.com/KevalKThumar/Querybook/releases/tag/v1.1.3
 [1.1.2]: https://github.com/KevalKThumar/Querybook/releases/tag/v1.1.2
 [1.1.0]: https://github.com/KevalKThumar/Querybook/releases/tag/v1.1.0
