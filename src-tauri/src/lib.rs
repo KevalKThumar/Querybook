@@ -268,6 +268,42 @@ async fn query(window: WebviewWindow, reg: State<'_, Registry>, sql: String, par
     blocking(move || s.with_conn(|c| db::query(c, &sql, &params))).await
 }
 
+/// Keep the row keys of a data grid (its `slot`) so its pages are index lookups.
+#[tauri::command]
+async fn build_keys(
+    window: WebviewWindow,
+    reg: State<'_, Registry>,
+    slot: u32,
+    generation: u32,
+    sql: String,
+    params: Vec<Cell>,
+) -> Res<Option<usize>> {
+    let s = reg.session(window.label())?;
+    blocking(move || s.build_keys(slot, generation, &sql, &params)).await
+}
+
+#[tauri::command]
+async fn page_by_keys(
+    window: WebviewWindow,
+    reg: State<'_, Registry>,
+    slot: u32,
+    generation: u32,
+    sql: String,
+    offset: usize,
+    n: usize,
+) -> Res<ResultSet> {
+    let s = reg.session(window.label())?;
+    blocking(move || s.page_by_keys(slot, generation, &sql, offset, n)).await
+}
+
+/// A grid closed. Fine when the window's session is already gone.
+#[tauri::command]
+fn drop_keys(window: WebviewWindow, reg: State<'_, Registry>, slot: u32) {
+    if let Some(s) = reg.get(window.label()) {
+        s.drop_keys(slot);
+    }
+}
+
 #[tauri::command]
 async fn execute(window: WebviewWindow, reg: State<'_, Registry>, sql: String, params: Vec<Cell>) -> Res<ExecOutcome> {
     let s = reg.session(window.label())?;
@@ -491,6 +527,9 @@ pub fn run() {
             open_path,
             connect,
             query,
+            build_keys,
+            page_by_keys,
+            drop_keys,
             execute,
             exec_script,
             write_changes,

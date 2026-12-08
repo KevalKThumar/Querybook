@@ -25,6 +25,17 @@ use crate::history::{Journal, Store};
 // ponytail: fixed cap; the grid pages with LIMIT/OFFSET so only the SQL editor hits it.
 pub const ROW_CAP: usize = 5_000;
 
+/// Most row keys one grid keeps (`Session::build_keys`); bigger results page with LIMIT/OFFSET.
+// ponytail: ~32 B per key, so up to ~64 MB per open grid; keep rowids as i64 if that ever matters.
+pub const KEYSET_CAP: usize = 2_000_000;
+
+/// One grid's row keys, in grid order, flattened (`width` values per row).
+struct Keyset {
+    generation: u32,
+    width: usize,
+    keys: Vec<Value>,
+}
+
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -130,6 +141,23 @@ fn collect(stmt: &mut Statement<'_>, params: Vec<Value>, cap: usize) -> Result<R
 pub fn query(conn: &Connection, sql: &str, params: &[Cell]) -> Result<ResultSet, AppError> {
     let mut stmt = conn.prepare(sql).map_err(sql_err)?;
     collect(&mut stmt, values(params)?, ROW_CAP)
+}
+
+/// Every row of `sql`, flattened, with its width; None when it has more than `cap` rows.
+fn read_keys(conn: &Connection, sql: &str, params: &[Cell], cap: usize) -> Result<Option<(usize, Vec<Value>)>, AppError> {
+    let mut stmt = conn.prepare(sql).map_err(sql_err)?;
+    let width = stmt.column_count();
+    let mut rows = stmt.query(params_from_iter(values(params)?)).map_err(sql_err)?;
+    let mut keys = Vec::new();
+    while let Some(row) = rows.next().map_err(sql_err)? {
+        if keys.len() == cap * width {
+            return Ok(None);
+        }
+        for i in 0..width {
+            keys.push(row.get::<_, Value>(i).map_err(sql_err)?);
+        }
+    }
+    Ok(Some((width, keys)))
 }
 
 pub fn execute(conn: &Connection, sql: &str, params: &[Cell]) -> Result<ExecOutcome, AppError> {
@@ -287,6 +315,8 @@ pub struct Session {
     journal: Journal,
     /// Where this database's saves are kept (None: not recorded).
     history: Option<Store>,
+    /// Row keys per open data grid (its slot), so pages are index lookups, not scans.
+    keysets: Mutex<HashMap<u32, Keyset>>,
 }
 
 impl Session {
@@ -298,6 +328,7 @@ impl Session {
             key: Mutex::new(None),
             journal: Journal::default(),
             history: None,
+            keysets: Mutex::new(HashMap::new()),
         }
     }
 
@@ -445,6 +476,49 @@ impl Session {
         if let Some(h) = lock(&self.interrupt).as_ref() {
             h.interrupt();
         }
+    }
+
+    /// Run `sql` (from `sql::select_keys`) and keep its keys as grid `slot`'s list, unless
+    /// the slot already holds a newer generation. Returns the row count, or None when the
+    /// list would pass KEYSET_CAP (the grid then pages with LIMIT/OFFSET).
+    pub fn build_keys(&self, slot: u32, generation: u32, sql: &str, params: &[Cell]) -> Result<Option<usize>, AppError> {
+        let read = self.with_conn(|c| read_keys(c, sql, params, KEYSET_CAP))?;
+        let mut sets = lock(&self.keysets);
+        if sets.get(&slot).is_some_and(|k| k.generation > generation) {
+            return Ok(None); // a newer list already landed; the grid drops this answer
+        }
+        Ok(match read {
+            Some((width, keys)) => {
+                let n = keys.len().checked_div(width).unwrap_or(0);
+                sets.insert(slot, Keyset { generation, width, keys });
+                Some(n)
+            }
+            None => {
+                sets.remove(&slot);
+                None
+            }
+        })
+    }
+
+    /// Rows `offset..offset + n` of grid `slot`'s key list, read with `sql` (from
+    /// `sql::select_by_keys`). Empty when that list is gone or from another generation:
+    /// the grid has moved on by then.
+    pub fn page_by_keys(&self, slot: u32, generation: u32, sql: &str, offset: usize, n: usize) -> Result<ResultSet, AppError> {
+        let keys = match lock(&self.keysets).get(&slot) {
+            Some(k) if k.generation == generation => {
+                let at = |row: usize| (row * k.width).min(k.keys.len());
+                k.keys[at(offset)..at(offset + n)].to_vec()
+            }
+            _ => return Ok(ResultSet::default()),
+        };
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(sql).map_err(sql_err)?;
+            collect(&mut stmt, keys, ROW_CAP)
+        })
+    }
+
+    pub fn drop_keys(&self, slot: u32) {
+        lock(&self.keysets).remove(&slot);
     }
 
     /// Encrypt, re-key or decrypt (key = None) via `sqlcipher_export` into a temp
@@ -610,6 +684,76 @@ pub mod tests {
         let plain = Session::new(Some(dir.join("plain.db")));
         plain.connect(None).unwrap();
         assert_eq!(file_kind(&dir.join("plain.db")), FileKind::Plain);
+    }
+
+    /// What SQLite plans for `sql` (the detail column of EXPLAIN QUERY PLAN).
+    fn plan(s: &Session, sql: &str, params: Vec<Value>) -> Vec<String> {
+        s.with_conn(|c| {
+            let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).map_err(sql_err)?;
+            let rows = st.query_map(params_from_iter(params), |r| r.get::<_, String>(3)).map_err(sql_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn key_lists_page_in_grid_order() {
+        use shared::sql::{RowKey, select_by_keys, select_keys, select_page};
+        let s = Session::new(Some(tmp_dir("keys").join("k.db")));
+        s.connect(None).unwrap();
+        s.with_conn(|c| {
+            c.execute_batch(
+                "CREATE TABLE t(name TEXT, n INTEGER);
+                 WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 10)
+                 INSERT INTO t SELECT 'row' || i, i % 3 FROM r;
+                 CREATE TABLE w(a TEXT, b INTEGER, v TEXT, PRIMARY KEY (a, b)) WITHOUT ROWID;
+                 INSERT INTO w VALUES ('x', 2, 'x2'), ('x', 1, 'x1'), ('y', 1, 'y1');",
+            )
+            .map_err(sql_err)
+        })
+        .unwrap();
+
+        // n > 0 keeps rows 1,2,4,5,7,8,10; n DESC then rowid: 2,5,8,1,4,7,10.
+        let filters = vec![("name".to_string(), "row".to_string()), ("n".to_string(), ">0".to_string())];
+        let sort = ("n".to_string(), true);
+        let (keys_sql, params) = select_keys("t", &RowKey::Rowid, Some(&sort), &filters);
+        assert_eq!(s.build_keys(1, 5, &keys_sql, &params).unwrap(), Some(7));
+        let page_sql = select_by_keys("t", &RowKey::Rowid, 3);
+        let page = s.page_by_keys(1, 5, &page_sql, 2, 3).unwrap();
+        let names: Vec<String> = page.rows.iter().map(|r| r[1].display()).collect();
+        assert_eq!(names, ["row8", "row1", "row4"]);
+        // Same rows and shape as the LIMIT/OFFSET page.
+        let (offset_sql, offset_params) = select_page("t", &RowKey::Rowid, Some(&sort), &filters, 3, 2);
+        let by_offset = s.with_conn(|c| query(c, &offset_sql, &offset_params)).unwrap();
+        assert_eq!((&page.columns[1..], &page.rows), (&by_offset.columns[1..], &by_offset.rows));
+        // The last page is short; n = 0 still brings the column names.
+        assert_eq!(s.page_by_keys(1, 5, &select_by_keys("t", &RowKey::Rowid, 1), 6, 1).unwrap().rows[0][1].display(), "row10");
+        assert_eq!(s.page_by_keys(1, 5, &select_by_keys("t", &RowKey::Rowid, 0), 7, 0).unwrap().columns[1..], ["name", "n"]);
+
+        // A late answer from an older generation neither replaces the list nor reads it.
+        assert_eq!(s.build_keys(1, 4, "SELECT _rowid_ FROM t", &[]).unwrap(), None);
+        assert_eq!(s.page_by_keys(1, 5, &page_sql, 0, 3).unwrap().rows.len(), 3);
+        assert!(s.page_by_keys(1, 4, &page_sql, 0, 3).unwrap().rows.is_empty());
+        // Over the cap: no list.
+        assert_eq!(s.with_conn(|c| read_keys(c, "SELECT _rowid_ FROM t", &[], 9)).unwrap(), None);
+        assert_eq!(s.with_conn(|c| read_keys(c, "SELECT _rowid_ FROM t", &[], 10)).unwrap().map(|(w, k)| (w, k.len())), Some((1, 10)));
+
+        // Each key is one index lookup, never a scan of the table.
+        let p = plan(&s, &page_sql, vec![Value::Integer(1); 3]);
+        assert!(p.iter().any(|d| d.starts_with("SEARCH t")) && !p.iter().any(|d| d.starts_with("SCAN t")), "{p:?}");
+
+        // WITHOUT ROWID table: its primary key.
+        let pk = RowKey::Pk(vec!["a".into(), "b".into()]);
+        let (keys_sql, params) = select_keys("w", &pk, None, &[]);
+        assert_eq!(s.build_keys(2, 1, &keys_sql, &params).unwrap(), Some(3));
+        let rows = s.page_by_keys(2, 1, &select_by_keys("w", &pk, 3), 0, 3).unwrap().rows;
+        assert_eq!(rows.iter().map(|r| r[2].display()).collect::<Vec<_>>(), ["x", "x", "y"]);
+        assert_eq!(rows.iter().map(|r| r[4].display()).collect::<Vec<_>>(), ["x1", "x2", "y1"]);
+        let p = plan(&s, &select_by_keys("w", &pk, 1), vec![Value::Text("x".into()), Value::Integer(1)]);
+        assert!(p.iter().any(|d| d.starts_with("SEARCH t USING PRIMARY KEY")) && !p.iter().any(|d| d.starts_with("SCAN t")), "{p:?}");
+
+        s.drop_keys(1);
+        assert!(s.page_by_keys(1, 5, &page_sql, 0, 3).unwrap().rows.is_empty());
     }
 
     #[test]

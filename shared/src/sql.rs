@@ -161,6 +161,29 @@ fn where_sql(filters: &[(String, String)], params: &mut Vec<Cell>) -> String {
     if parts.is_empty() { String::new() } else { format!(" WHERE {}", parts.join(" AND ")) }
 }
 
+/// `SELECT <select> FROM table WHERE <filters> ORDER BY <sort>, <key>`: the grid's rows, in
+/// grid order. Ordering by the key last keeps that order the same from one query to the next.
+fn grid_select(
+    select: &[String],
+    table: &str,
+    key: &RowKey,
+    sort: Option<&(String, bool)>,
+    filters: &[(String, String)],
+    params: &mut Vec<Cell>,
+) -> String {
+    let mut sql = format!("SELECT {} FROM {}", select.join(", "), quote_ident(table));
+    sql += &where_sql(filters, params);
+    let mut order: Vec<String> = Vec::new();
+    if let Some((col, desc)) = sort {
+        order.push(format!("{} {}", quote_ident(col), if *desc { "DESC" } else { "ASC" }));
+    }
+    order.extend(key.exprs());
+    if !order.is_empty() {
+        sql += &format!(" ORDER BY {}", order.join(", "));
+    }
+    sql
+}
+
 /// `SELECT <key cells>, * ...` page for the data grid. Rows are ordered by the sort
 /// column, then the key, so LIMIT/OFFSET pages are stable.
 pub fn select_page(
@@ -174,20 +197,49 @@ pub fn select_page(
     let mut params = Vec::new();
     let mut select: Vec<String> = key.exprs();
     select.push("*".into());
-    let mut sql = format!("SELECT {} FROM {}", select.join(", "), quote_ident(table));
-    sql += &where_sql(filters, &mut params);
-    let mut order: Vec<String> = Vec::new();
-    if let Some((col, desc)) = sort {
-        order.push(format!("{} {}", quote_ident(col), if *desc { "DESC" } else { "ASC" }));
-    }
-    order.extend(key.exprs());
-    if !order.is_empty() {
-        sql += &format!(" ORDER BY {}", order.join(", "));
-    }
+    let mut sql = grid_select(&select, table, key, sort, filters, &mut params);
     sql += " LIMIT ? OFFSET ?";
     params.push(Cell::Int(limit.to_string()));
     params.push(Cell::Int(offset.to_string()));
     (sql, params)
+}
+
+/// The key of every row the grid shows, in grid order. The backend keeps the list, and
+/// `select_by_keys` then reads any page of it with index lookups instead of a scan.
+pub fn select_keys(
+    table: &str,
+    key: &RowKey,
+    sort: Option<&(String, bool)>,
+    filters: &[(String, String)],
+) -> (String, Vec<Cell>) {
+    let mut params = Vec::new();
+    let sql = grid_select(&key.exprs(), table, key, sort, filters, &mut params);
+    (sql, params)
+}
+
+/// The rows of `n` keys from `select_keys`, in that order and in `select_page`'s shape
+/// (key cells, then `*`). Params: the keys, row after row. Not for views (no key).
+pub fn select_by_keys(table: &str, key: &RowKey, n: usize) -> String {
+    let exprs = key.exprs();
+    let t = quote_ident(table);
+    if n == 0 {
+        // No rows, but still the column names.
+        let select: Vec<String> = exprs.into_iter().chain(["*".into()]).collect();
+        return format!("SELECT {} FROM {t} LIMIT 0", select.join(", "));
+    }
+    let names: Vec<String> = (0..exprs.len()).map(|i| format!("k{i}")).collect();
+    let holes = vec!["?"; exprs.len()].join(", ");
+    let values: Vec<String> = (0..n).map(|p| format!("({p}, {holes})")).collect();
+    let select: Vec<String> = exprs.iter().map(|e| format!("t.{e}")).chain(["t.*".into()]).collect();
+    let on: Vec<String> = exprs.iter().zip(&names).map(|(e, k)| format!("t.{e} = k.{k}")).collect();
+    // CROSS JOIN keeps k as the outer loop, so each key is one index lookup into the table.
+    format!(
+        "WITH k(p, {}) AS (VALUES {}) SELECT {} FROM k CROSS JOIN {t} AS t ON {} ORDER BY k.p",
+        names.join(", "),
+        values.join(", "),
+        select.join(", "),
+        on.join(" AND ")
+    )
 }
 
 pub fn count_rows(table: &str, filters: &[(String, String)]) -> (String, Vec<Cell>) {
@@ -464,6 +516,24 @@ mod tests {
             params,
             vec![Cell::Text("%50\\%%".into()), Cell::Text("18".into()), Cell::Int("200".into()), Cell::Int("400".into())]
         );
+    }
+
+    #[test]
+    fn pages_by_key() {
+        let filters = vec![("name".into(), "a".into())];
+        let (sql, params) = select_keys("users", &RowKey::Rowid, Some(&("age".into(), false)), &filters);
+        assert_eq!(sql, r#"SELECT _rowid_ FROM "users" WHERE CAST("name" AS TEXT) LIKE ? ESCAPE '\' ORDER BY "age" ASC, _rowid_"#);
+        assert_eq!(params, vec![Cell::Text("%a%".into())]);
+        assert_eq!(
+            select_by_keys("users", &RowKey::Rowid, 2),
+            r#"WITH k(p, k0) AS (VALUES (0, ?), (1, ?)) SELECT t._rowid_, t.* FROM k CROSS JOIN "users" AS t ON t._rowid_ = k.k0 ORDER BY k.p"#
+        );
+        let pk = RowKey::Pk(vec!["a".into(), "b".into()]);
+        assert_eq!(
+            select_by_keys("t", &pk, 1),
+            r#"WITH k(p, k0, k1) AS (VALUES (0, ?, ?)) SELECT t."a", t."b", t.* FROM k CROSS JOIN "t" AS t ON t."a" = k.k0 AND t."b" = k.k1 ORDER BY k.p"#
+        );
+        assert_eq!(select_by_keys("t", &pk, 0), r#"SELECT "a", "b", * FROM "t" LIMIT 0"#);
     }
 
     #[test]
