@@ -7,6 +7,7 @@ use std::ops::Range;
 
 use serde::Serialize;
 use shared::sql::RowKey;
+use shared::vault::SavedKey;
 use shared::{Cell, KeyInput, SqlExportOptions};
 
 /// Stateless Tauri-command layer for the module (impl in `database_service.rs`).
@@ -282,6 +283,24 @@ pub struct PathRequest<'a> {
 #[derive(Serialize)]
 pub struct KeyRequest {
     pub key: Option<KeyInput>,
+}
+
+#[derive(Serialize)]
+pub struct VaultPutRequest<'a> {
+    /// The name of the entry being edited; None adds one.
+    pub previous: Option<&'a str>,
+    pub entry: &'a SavedKey,
+}
+
+#[derive(Serialize)]
+pub struct NameRequest<'a> {
+    pub name: &'a str,
+}
+
+#[derive(Serialize)]
+pub struct RememberRequest<'a> {
+    pub key: &'a KeyInput,
+    pub file: &'a str,
 }
 
 #[derive(Serialize)]

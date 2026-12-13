@@ -27,6 +27,12 @@ pub const CMD_IMPORT_CSV: &str = "import_csv";
 pub const CMD_IMPORT_SQL: &str = "import_sql";
 pub const CMD_EXPORT_CSV: &str = "export_csv";
 pub const CMD_EXPORT_SQL: &str = "export_sql";
+pub const CMD_VAULT_LOAD: &str = "vault_load";
+pub const CMD_VAULT_PUT: &str = "vault_put";
+pub const CMD_VAULT_DELETE: &str = "vault_delete";
+pub const CMD_VAULT_REMEMBER: &str = "vault_remember";
+pub const CMD_VAULT_IMPORT: &str = "vault_import";
+pub const CMD_VAULT_EXPORT: &str = "vault_export";
 
 // Routes
 pub const ROUTE_BROWSER: &str = "/database/browser";

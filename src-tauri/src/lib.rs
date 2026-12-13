@@ -8,6 +8,7 @@ mod history;
 mod io;
 mod support;
 mod updater;
+mod vault;
 mod watchdog;
 
 use std::fs;
@@ -91,7 +92,7 @@ async fn session_info(window: WebviewWindow, reg: State<'_, Registry>) -> Res<Se
 #[tauri::command]
 async fn open_dialog(app: AppHandle, window: WebviewWindow, create: bool) -> Res<OpenOutcome> {
     let dialog = app.dialog().file().set_parent(&window);
-    // Open takes any file: a database can have any extension (.logger, .veroval, none); its header
+    // Open takes any file: a database can have any extension (.shoplog, .orders, none); its header
     // decides. No filters at all, since macOS treats "*" as a literal extension and GTK as "*.*".
     let picked = if create {
         dialog
@@ -560,6 +561,12 @@ pub fn run() {
             updater::dismiss_update,
             updater::install_update,
             updater::open_release_page,
+            vault::vault_load,
+            vault::vault_put,
+            vault::vault_delete,
+            vault::vault_remember,
+            vault::vault_export,
+            vault::vault_import,
         ])
         .build(context)
         .expect("error while building tauri application")

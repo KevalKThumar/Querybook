@@ -4,6 +4,7 @@
 
 use leptos::html::Input;
 use leptos::prelude::*;
+use shared::vault::SavedKey;
 
 use crate::database::database_constant::CIPHER_DEFAULTS;
 use crate::database::database_structure::CipherMode;
@@ -21,6 +22,12 @@ pub fn cipher_dialog_view(
     confirm: RwSignal<String>,
     raw_key: RwSignal<bool>,
     needs_confirm: Signal<bool>,
+    saved: Signal<Vec<SavedKey>>,
+    show_saved: Signal<bool>,
+    on_pick: Callback<usize>,
+    unlocking: Signal<bool>,
+    remember: RwSignal<bool>,
+    remember_label: Signal<String>,
     error: Signal<Option<String>>,
     busy: Signal<bool>,
     on_confirm: Callback<()>,
@@ -67,6 +74,32 @@ pub fn cipher_dialog_view(
                             />
                         </Show>
 
+                        <Show when=move || show_saved.get() fallback=|| ()>
+                            <label class="form-label cipher-label">"Saved password"</label>
+                            <select
+                                class="form-select form-select-sm mb-2"
+                                aria-label="Saved password"
+                                on:change=move |ev| {
+                                    if let Ok(i) = event_target_value(&ev).parse::<usize>() {
+                                        on_pick.run(i);
+                                    }
+                                }
+                            >
+                                <option value="" selected=true disabled=true>"Choose a saved password…"</option>
+                                {move || {
+                                    saved
+                                        .get()
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, e)| {
+                                            let label = format!("{} — {}", e.name, e.keywords.join(", "));
+                                            view! { <option value=i.to_string()>{label}</option> }
+                                        })
+                                        .collect_view()
+                                }}
+                            </select>
+                        </Show>
+
                         <label class="form-label cipher-label">{move || if needs_current.get() { "New password" } else { "Password" }}</label>
                         <div class="input-group input-group-sm mb-2">
                             <input
@@ -87,6 +120,18 @@ pub fn cipher_dialog_view(
                                 <option value="raw" selected=move || raw_key.get()>"Raw key"</option>
                             </select>
                         </div>
+
+                        <Show when=move || unlocking.get() fallback=|| ()>
+                            <label class="form-check cipher-remember">
+                                <input
+                                    class="form-check-input"
+                                    type="checkbox"
+                                    prop:checked=move || remember.get()
+                                    on:change=move |ev| remember.set(event_target_checked(&ev))
+                                />
+                                <span class="form-check-label">{move || remember_label.get()}</span>
+                            </label>
+                        </Show>
 
                         <Show when=move || needs_confirm.get() fallback=|| ()>
                             <label class="form-label cipher-label">"Confirm password"</label>

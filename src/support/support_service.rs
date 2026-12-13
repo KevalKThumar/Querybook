@@ -41,6 +41,7 @@ impl SupportService {
             about_open: RwSignal::new(false),
             shortcuts_open: RwSignal::new(false),
             settings_open: RwSignal::new(false),
+            passwords_open: RwSignal::new(false),
             update: RwSignal::new(UpdateStatus::default()),
             update_progress: RwSignal::new(None),
             update_open: RwSignal::new(false),

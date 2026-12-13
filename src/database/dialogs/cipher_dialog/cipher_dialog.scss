@@ -15,6 +15,11 @@
 
 .cipher-key-type { max-width: 130px; }
 
+.cipher-remember {
+  margin-bottom: $spacing-sm;
+  font-size: $font-size-sm;
+}
+
 .cipher-settings {
   margin-top: $spacing-md;
   padding: $spacing-sm $spacing-md;

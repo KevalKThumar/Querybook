@@ -12,6 +12,7 @@ use leptos::prelude::*;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use shared::history::HistoryPage;
+use shared::vault::{ImportOutcome, SavedKey, Vault};
 use shared::{
     AppError, Cell, CsvPreview, ExecOutcome, KeyInput, OpenOutcome, ResultSet, ScriptOutcome, SessionInfo,
     SqlExportOptions, sql,
@@ -24,12 +25,14 @@ use crate::database::database_constant::{
     CMD_PICK_IMPORT_FILE, CMD_QUERY, CMD_SESSION_INFO, CMD_SET_ENCRYPTION, CMD_WRITE_CHANGES, HISTORY_SEPARATOR,
     MAX_HISTORY, MAX_RECENT_FILES, SNIPPET_NAME_SEPARATOR, SQL_BEGIN_EDIT, SQL_FOREIGN_KEYS, SQL_LOAD_SCHEMA,
     SQL_REVERT_CHANGES, SQL_TABLE_COLUMNS, STORAGE_HISTORY_PREFIX, STORAGE_RECENT_FILES, STORAGE_SNIPPETS,
+    CMD_VAULT_DELETE, CMD_VAULT_EXPORT, CMD_VAULT_IMPORT, CMD_VAULT_LOAD, CMD_VAULT_PUT, CMD_VAULT_REMEMBER,
 };
 use crate::database::database_structure::{
     BuildKeysRequest, ColumnInfo, CsvPreviewRequest, DatabaseService, EncryptionRequest, ExportCsvRequest, ExportItem,
     ExportSqlRequest, PageByKeysRequest, SlotRequest,
     ForeignKey, HistoryRequest, ImportCsvRequest, KeyRequest,
     OpenDialogRequest, PathRequest, PickFileRequest, SchemaObject, ScriptRequest, SqlRequest,
+    NameRequest, RememberRequest, VaultPutRequest,
 };
 use crate::shared::services::local_storage_service::LocalStorageService;
 use crate::shared::services::os_bridge::{NoArgs, OsBridge};
@@ -95,6 +98,43 @@ impl DatabaseService {
     // one needs its `current` key.
     pub async fn set_encryption(current: &str, key: Option<KeyInput>) -> Result<SessionInfo, AppError> {
         OsBridge::invoke(CMD_SET_ENCRYPTION, &EncryptionRequest { current, key }).await
+    }
+
+    // Keval Thumar
+    // The saved passwords (Settings › Saved Passwords). Empty on error, which is toasted.
+    pub async fn vault_load(toast: ToastService) -> Vault {
+        Self::call(CMD_VAULT_LOAD, &NoArgs {}, toast).await.unwrap_or_default()
+    }
+
+    // Keval Thumar
+    // Add `entry`, or replace the one named `previous`. Each change re-reads the list in the
+    // backend, so another window's change isn't lost. The error is returned for the form.
+    pub async fn vault_put(previous: Option<&str>, entry: &SavedKey) -> Result<Vault, AppError> {
+        OsBridge::invoke(CMD_VAULT_PUT, &VaultPutRequest { previous, entry }).await
+    }
+
+    pub async fn vault_delete(name: &str, toast: ToastService) -> Option<Vault> {
+        Self::call(CMD_VAULT_DELETE, &NameRequest { name }, toast).await
+    }
+
+    // Keval Thumar
+    // "Save this password": keep `key`, which just opened `file`, for files like it.
+    pub async fn vault_remember(key: &KeyInput, file: &str, toast: ToastService) -> Option<Vault> {
+        Self::call(CMD_VAULT_REMEMBER, &RememberRequest { key, file }, toast).await
+    }
+
+    // Keval Thumar
+    // Merge a passwords file the user picks into the list. None when cancelled or failed.
+    pub async fn vault_import(toast: ToastService) -> Option<ImportOutcome> {
+        Self::call::<_, Option<ImportOutcome>>(CMD_VAULT_IMPORT, &NoArgs {}, toast).await.flatten()
+    }
+
+    // Keval Thumar
+    // Save the list as JSON where the user picks, to share with the team.
+    pub async fn vault_export(toast: ToastService) {
+        if let Some(Some(path)) = Self::call::<_, Option<String>>(CMD_VAULT_EXPORT, &NoArgs {}, toast).await {
+            toast.success(&format!("Passwords exported to {path}. The file isn't encrypted; share it with care."));
+        }
     }
 
     pub async fn query(sql: &str, params: &[Cell], toast: ToastService) -> Option<ResultSet> {

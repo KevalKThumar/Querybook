@@ -21,6 +21,7 @@ pub fn settings_dialog_view(
     on_check: Callback<()>,
     on_logs: Callback<()>,
     on_reports: Callback<()>,
+    on_passwords: Callback<()>,
 ) -> impl IntoView {
     view! {
         <DialogShell open on_close class="settings-dialog">
@@ -83,6 +84,17 @@ pub fn settings_dialog_view(
                             </span>
                         </div>
                     </Show>
+                </section>
+
+                <section class="settings-section">
+                    <div class="settings-title">"Saved passwords"</div>
+                    <p class="settings-hint">
+                        "Open encrypted databases without typing: Querybook tries the saved password whose keywords "
+                        "match the file's name or extension."
+                    </p>
+                    <button class="btn btn-sm btn-outline-secondary" on:click=move |_| on_passwords.run(())>
+                        <i class="bi bi-key"></i>" Saved Passwords…"
+                    </button>
                 </section>
 
                 <section class="settings-section">

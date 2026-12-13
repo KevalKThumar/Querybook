@@ -23,6 +23,10 @@ pub fn SettingsDialog() -> impl IntoView {
         open.set(false);
         support.show_reports(None);
     });
+    let on_passwords = Callback::new(move |_: ()| {
+        open.set(false);
+        support.passwords_open.set(true);
+    });
 
     let on_auto_update = Callback::new(move |on: bool| SupportService::set_auto_update(on, toast));
     let on_check = Callback::new(move |_: ()| support.check_now(toast));
@@ -38,5 +42,6 @@ pub fn SettingsDialog() -> impl IntoView {
         on_check,
         on_logs,
         on_reports,
+        on_passwords,
     )
 }

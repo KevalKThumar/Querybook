@@ -9,6 +9,7 @@ use crate::{
     support::dialogs::{
         about_dialog::about_dialog_component::AboutDialog, crash_prompt_dialog::crash_prompt_dialog_component::CrashPromptDialog,
         crash_reports_dialog::crash_reports_dialog_component::CrashReportsDialog,
+        saved_passwords_dialog::saved_passwords_dialog_component::SavedPasswordsDialog,
         settings_dialog::settings_dialog_component::SettingsDialog, shortcuts_dialog::shortcuts_dialog_component::ShortcutsDialog,
         update_dialog::update_dialog_component::UpdateDialog,
     },
@@ -54,6 +55,7 @@ pub fn App() -> impl IntoView {
         <AboutDialog />
         <ShortcutsDialog />
         <SettingsDialog />
+        <SavedPasswordsDialog />
         <UpdateDialog />
         <UpdateBanner />
     }

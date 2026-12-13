@@ -36,6 +36,7 @@ computer: the only network request Querybook makes is the update check, and only
 
 **Encryption (SQLCipher 4)**
 - Opens encrypted databases with a passphrase or a raw key (64 or 96 hex characters).
+- **Saved passwords** (Settings › Saved Passwords…): keywords such as `Orders, Shoplog` pick the password for a file by its name or extension, so it opens without asking. Share the list with your team as JSON (Export… / Import…).
 - Can create an encrypted database, encrypt an existing one, change its key, or remove encryption.
 - Uses SQLCipher 4 default settings only: page size 4096, KDF 256,000 iterations, HMAC and KDF SHA512, plaintext header 0. These are the defaults DB Browser for SQLite and the `sqlcipher` CLI use.
 
