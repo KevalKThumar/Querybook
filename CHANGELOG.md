@@ -2,7 +2,7 @@
 
 All notable changes to Querybook are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
-## [Unreleased]
+## [1.2.1] — 2026-12-13
 
 ### Added
 - **Saved passwords** (Settings › Saved Passwords…). Save the SQLCipher passwords you use every day, each with keywords such as `Orders, Shoplog`. Opening an encrypted file whose name or extension contains a keyword (90 % alike or closer) tries that password first, so the file opens without the Unlock dialog. If no saved password matches or opens it, the Unlock dialog lists them in a **Saved password** menu. **Save this password** in the Unlock dialog adds the one you typed, for files with that extension (or, for `.db`, `.sqlite` and other generic extensions, names like that file's). **Export…** and **Import…** share the list as JSON with your team; an import updates passwords with the same name and adds the rest.
@@ -106,6 +106,7 @@ First public release, for macOS on Apple Silicon.
 - Database tab: file facts, the foreign-key enforcement switch, and integrity, quick and foreign-key checks, optimize and VACUUM.
 - Light, dark and system themes.
 
+[1.2.1]: https://github.com/KevalKThumar/Querybook/releases/tag/v1.2.1
 [1.2.0]: https://github.com/KevalKThumar/Querybook/releases/tag/v1.2.0
 [1.1.3]: https://github.com/KevalKThumar/Querybook/releases/tag/v1.1.3
 [1.1.2]: https://github.com/KevalKThumar/Querybook/releases/tag/v1.1.2
