@@ -1,30 +1,45 @@
-// End-to-end test of the Windows app through UI Automation, with agent-desktop
-// (npm install -g agent-desktop). Drives the real UI on throwaway databases, plain then
-// SQLCipher-encrypted: Import SQL (a script's BEGIN … COMMIT waits for Write Changes;
-// ATTACH, re-keying and file-level PRAGMAs, VACUUM and extensions are refused), Ctrl+S,
-// Revert, the SQL editor (not held to Import SQL's limits), the close prompt
-// (Cancel / Don't Save), encrypt → reopen → unlock, then the Help menu, Settings and About,
-// the blank-window watchdog (Reload keeps pending changes), a crash and the report the next
-// launch offers, and that the logs folder holds no paths, keys or data.
+// End-to-end test of the Windows and Linux app with agent-desktop (npm install -g
+// agent-desktop), through UI Automation on Windows and AT-SPI on Linux. Drives the real UI on
+// throwaway databases, plain then SQLCipher-encrypted: Import SQL (a script's BEGIN … COMMIT
+// waits for Write Changes; ATTACH, re-keying and file-level PRAGMAs, VACUUM and extensions are
+// refused), Ctrl+S, Revert, the SQL editor (not held to Import SQL's limits), the close prompt
+// (Cancel / Don't Save), encrypt → reopen → unlock; saved passwords (Settings › Saved
+// Passwords…: add, Export…, Import… a team file, a keyword in the name opens the file, the
+// Unlock dialog's saved-password menu and Save this password, a wrong saved password falls
+// back to the dialog); then the Help menu, Settings and About, the blank-window watchdog
+// (Reload keeps pending changes), a crash and the report the next launch offers, and that the
+// logs folder holds no paths, keys or data.
 //
-// It takes the mouse and keyboard for about a minute (WebView text fields only take real
-// input), so don't type while it runs. It borrows the clipboard and puts its text back.
+// It takes the mouse and keyboard for a few minutes (WebView text fields only take real
+// input), so don't type while it runs. It borrows the clipboard and puts its text back, and
+// keeps your saved passwords and update answer aside while it runs.
 // Querybook must not be running: it's single-instance, so a launch would hand the test's
 // files to that window.
+// Linux needs an X11 session with a window manager (agent-desktop focuses windows and sends
+// keys through X11) and the AT-SPI bus, as any desktop session has; on a server, see
+// scripts/e2e-linux.Dockerfile.
 //
-//   node scripts/e2e-windows.mjs                     # target/release/querybook.exe
-//   node scripts/e2e-windows.mjs "C:\path\to\querybook.exe"
+//   node scripts/e2e-windows-linux.mjs               # target/release/querybook(.exe)
+//   node scripts/e2e-windows-linux.mjs "C:\path\to\querybook.exe"
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-const APP = resolve(process.argv[2] ?? 'target/release/querybook.exe');
-const AD = join(process.env.APPDATA ?? '', 'npm/node_modules/agent-desktop/bin/agent-desktop-win32-x64.exe');
+const WIN = process.platform === 'win32';
+const APP = resolve(process.argv[2] ?? `target/release/querybook${WIN ? '.exe' : ''}`);
+// Windows: the binary itself (spawnSync can't run npm's .cmd shim). Linux: the one on PATH.
+const AD = WIN ? join(process.env.APPDATA ?? '', 'npm/node_modules/agent-desktop/bin/agent-desktop-win32-x64.exe') : 'agent-desktop';
+// The app's settings and logs folders (Tauri's app_config_dir and app_log_dir).
+const ID = 'com.kevalthumar.querybook';
+const CONFIG = join(WIN ? process.env.APPDATA ?? '' : process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), ID);
+const LOGS = join(WIN ? process.env.LOCALAPPDATA ?? '' : process.env.XDG_DATA_HOME || join(homedir(), '.local/share'), ID, 'logs');
 const DIR = mkdtempSync(join(tmpdir(), 'querybook-e2e-'));
 const DB = join(DIR, 'shop.db');
 const KEY = 'e2e-pass-42';
+const KEY2 = 'e2e-pass-43';
+const TEAMPASS = 'e2e-team-pass-44';
 const slash = (p) => p.replaceAll('\\', '/');
 let fails = 0;
 
@@ -47,7 +62,9 @@ function q(sql, path = DB) {
   } catch (e) { return `ERR ${e.message}`; }
 }
 const tables = () => { const r = q("SELECT group_concat(name) AS t FROM sqlite_master WHERE type = 'table'"); return typeof r === 'string' ? r : r[0].t; };
-const running = () => execFileSync('tasklist', ['/FI', 'IMAGENAME eq querybook.exe', '/NH'], { encoding: 'utf8' }).includes('querybook.exe');
+const running = () => (WIN
+  ? execFileSync('tasklist', ['/FI', 'IMAGENAME eq querybook.exe', '/NH'], { encoding: 'utf8' }).includes('querybook.exe')
+  : spawnSync('pgrep', ['-x', 'querybook']).status === 0);
 // The WebView nests its content deep: at the default --max-depth 10 only the toolbar and status
 // bar are in reach, and a wait for anything else (toasts, the sidebar) never matches.
 const deep = ['--max-depth', '40', '--timeout-ms', '8000'];
@@ -72,8 +89,10 @@ const front = () => ad('--headed', 'focus-window', '--app', 'querybook');
 // `press --app` needs focus it can verify inside the WebView, which it rarely gets, so bring
 // Querybook to the front and press system-wide.
 const key = (combo) => { front(); ad('--headed', 'press', combo); };
-// agent-desktop has no names for / and , so those shortcuts go through Windows' SendKeys ("^/" = Ctrl+/).
+// agent-desktop has no Windows names for / and , so there those shortcuts go through SendKeys
+// ("^/" = Ctrl+/); Linux takes X keysym names.
 const sendKeys = (keys) => {
+  if (!WIN) return key({ '^/': 'ctrl+slash', '^,': 'ctrl+comma' }[keys]);
   front();
   spawnSync('powershell', ['-NoProfile', '-Command', `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('${keys}')`]);
 };
@@ -113,7 +132,10 @@ function launch(path, ready = 'button:Import SQL') {
 }
 /** Close the window; answer the close prompt with `answer` if it comes up. */
 function closeApp(answer = "Don't Save") {
-  click('button', 'Close', '--exact');
+  // Linux: the window manager's close (the title bar isn't in the accessibility tree). It waits
+  // for the app to quit, which the close prompt holds up, so don't wait for it.
+  if (WIN) click('button', 'Close', '--exact');
+  else spawn(AD, ['close-app', 'querybook'], { detached: true, stdio: 'ignore' }).unref();
   for (let i = 0; i < 10 && running(); i++) {
     const prompt = ad('list-windows', '--app', 'querybook').data?.find((w) => w.title === 'Unsaved changes');
     if (prompt) {
@@ -123,28 +145,52 @@ function closeApp(answer = "Don't Save") {
     sleep(500);
   }
 }
+/** Answer the native Open or Save dialog that is coming up with `path`. */
+function pickFile(path) {
+  const titles = WIN ? ['Open', 'Save As'] : ['Open File', 'Save File'];   // the system's own titles
+  let dlg;
+  for (let i = 0; i < 30 && !dlg; i++) {
+    dlg = ad('list-windows', '--app', 'querybook').data?.find((w) => titles.includes(w.title));
+    if (!dlg) sleep(300);
+  }
+  if (!dlg) return console.log('  (the file dialog never came up)');
+  if (WIN) {
+    // The shell's file view makes this tree large; give the read time.
+    const name = ad('find', '--window-id', dlg.id, '--role', 'textfield', '--name', 'File name:', '--exact', '--first', '--timeout-ms', '15000').data?.match?.ref_id;
+    ad('set-value', name, path);
+  } else {
+    // GTK: Ctrl+L opens an Open dialog's location field; a Save dialog's name field takes a whole path.
+    ad('--headed', 'focus-window', '--window-id', dlg.id);
+    if (dlg.title === 'Open File') ad('--headed', 'press', 'ctrl+l');
+    ad('clipboard-set', path);
+    ad('--headed', 'press', 'ctrl+a');
+    ad('--headed', 'press', 'ctrl+v');
+  }
+  ad('--headed', 'press', 'return');   // the dialog is in front
+  for (let i = 0; i < 20 && ad('list-windows', '--app', 'querybook').data?.some((w) => w.id === dlg.id); i++) sleep(300);
+}
 /** Toolbar › Import SQL, then pick `file` from DIR in the Open dialog. */
 function importSql(file) {
   click('button', 'Import SQL');
-  let dlg;
-  for (let i = 0; i < 30 && !dlg; i++) {
-    dlg = ad('list-windows', '--app', 'querybook').data?.find((w) => w.title === 'Open');
-    if (!dlg) sleep(300);
-  }
-  if (!dlg) return console.log('  (the Open dialog never came up)');
-  // The shell's file view makes this tree large; give the read time.
-  const name = ad('find', '--window-id', dlg.id, '--role', 'textfield', '--name', 'File name:', '--exact', '--first', '--timeout-ms', '15000').data?.match?.ref_id;
-  ad('set-value', name, join(DIR, file));
-  ad('--headed', 'press', 'return');   // the dialog is in front
-  for (let i = 0; i < 20 && ad('list-windows', '--app', 'querybook').data?.some((w) => w.title === 'Open'); i++) sleep(300);
+  pickFile(join(DIR, file));
 }
 
 // ── preflight ──
-if (!existsSync(AD)) { console.log(`No agent-desktop at ${AD}. Install it: npm install -g agent-desktop`); process.exit(1); }
+if (spawnSync(AD, ['version']).error) { console.log(`No agent-desktop at ${AD}. Install it: npm install -g agent-desktop`); process.exit(1); }
 if (!existsSync(APP)) { console.log(`No app at ${APP}. Build it first: cargo tauri build --no-bundle`); process.exit(1); }
 if (running()) { console.log('Close Querybook first (it is single-instance); the test closes its own window when done.'); process.exit(1); }
 const clipboard = ad('clipboard-get').data?.text;
 process.on('exit', () => { if (clipboard) ad('clipboard-set', clipboard); else ad('clipboard-clear'); });
+process.on('SIGINT', () => process.exit(130));   // Ctrl+C still puts things back
+// Saved passwords live in the settings folder: keep the user's in DIR (where they stay if the
+// test is killed) and start with none, so the locked files below reach the Unlock dialog.
+const PWFILE = join(CONFIG, 'passwords.json');
+const PWKEPT = join(DIR, 'passwords.json.saved');
+if (existsSync(PWFILE)) { copyFileSync(PWFILE, PWKEPT); unlinkSync(PWFILE); }
+process.on('exit', () => {
+  if (existsSync(PWKEPT)) { copyFileSync(PWKEPT, PWFILE); unlinkSync(PWKEPT); }
+  else if (existsSync(PWFILE)) unlinkSync(PWFILE);
+});
 
 // ── fixtures ──
 const db = new DatabaseSync(DB);
@@ -244,11 +290,100 @@ check('the original key still unlocks it (the import did not re-key it)',
 see("…and the encrypted import's table was written", 'secret');
 closeApp();
 
+// ── Saved passwords ──
+// shop.db is now encrypted with KEY: its copies are the locked files below.
+const locked = (name) => { const p = join(DIR, name); copyFileSync(DB, p); return p; };
+const saved = () => { try { return JSON.parse(readFileSync(PWFILE, 'utf8')).entries; } catch { return []; } };
+const PLAIN = join(DIR, 'plain.db');
+{ const d = new DatabaseSync(PLAIN); d.exec('CREATE TABLE t (id INTEGER PRIMARY KEY);'); d.close(); }
+launch(PLAIN);
+sendKeys('^,');
+click('button', 'Saved Passwords…');
+see('Settings › Saved Passwords… opens the list', 'No saved passwords yet');
+function addPassword(name, keywords, password) {
+  click('button', 'Add Password');
+  waitText('Add a password');
+  // The form focuses Name; Tab goes on to Keywords and Password, and Return saves.
+  paste(name); key('tab'); paste(keywords); key('tab'); paste(password); key('return');
+}
+addPassword('E2E', 'Orders, Shoplog', KEY);
+see('…Add Password saves one', 'Saved “E2E”');
+check('…to passwords.json, with its keywords', saved().map((e) => `${e.name} ${e.keywords.join(',')}`)[0], 'E2E Orders,Shoplog');
+if (!WIN) check('…readable only by the user', existsSync(PWFILE) && (statSync(PWFILE).mode & 0o777).toString(8), '600');
+addPassword('Wrong', 'mismatch', KEY2);
+see('…a second one', 'Saved “Wrong”');
+const shown = JSON.stringify(ad('snapshot', '--app', 'querybook', ...deep).data ?? '');
+check('the list never shows a password', [KEY, KEY2].filter((k) => shown.includes(k)).length, 0);
+
+const exported = join(DIR, 'exported.json');
+click('button', 'Export…');
+pickFile(exported);
+waitText('Passwords exported to', 10000);
+check('Export… writes the list as JSON', (() => {
+  try { const v = JSON.parse(readFileSync(exported, 'utf8')); return `${v.version} ${v.entries.length}`; } catch (e) { return e.message; }
+})(), '1 2');
+
+// Import merges by name: E2E gains a keyword, Team is added.
+const team = join(DIR, 'team-passwords.json');
+writeFileSync(team, JSON.stringify({ version: 1, entries: [
+  { name: 'e2e', key: { mode: 'Passphrase', value: KEY }, keywords: ['teamkw'] },
+  { name: 'Team', key: { mode: 'Passphrase', value: TEAMPASS }, keywords: ['teamfile'] },
+] }));
+click('button', 'Import…');
+pickFile(team);
+see('Import… merges a team file', 'Imported: 1 new, 1 updated.');
+check('…by name, keeping the keywords', saved().map((e) => `${e.name}:${e.keywords.join(',')}`).join(' '),
+  'E2E:Orders,Shoplog,teamkw Wrong:mismatch Team:teamfile');
+key('escape');
+closeApp();
+
+// A keyword in the extension opens the file with no Unlock dialog.
+launch(locked('pw-1.Orders'));
+see('a saved password whose keyword is in the name opens the file', 'Opened with the saved password “E2E”', 15000);
+check('…without the Unlock dialog', waitText('Unlock pw-1.Orders', 1000) ? 'shown' : 'not shown', 'not shown');
+closeApp();
+
+// No keyword matches: the Unlock dialog's menu fills the password; Save keeps it for .enc files.
+launch(locked('other.enc'));
+waitText('Unlock other.enc', 15000);
+// A closed <select> takes arrow keys here (not on macOS): Down picks the first entry.
+ad('--headed', 'focus', ref('combobox', 'Saved password'));
+key('down');
+let picked;
+for (let i = 0; i < 10 && picked !== 'E2E — Orders, Shoplog, teamkw'; i++) {
+  picked = ad('find', '--app', 'querybook', '--role', 'combobox', '--name', 'Saved password', '--first').data?.match?.value;
+  if (picked !== 'E2E — Orders, Shoplog, teamkw') sleep(400);
+}
+check('…picking it fills the dialog', picked, 'E2E — Orders, Shoplog, teamkw');
+click('checkbox', 'Save this password for .enc files');
+// Return in the password field submits; a button named Open would also match the toolbar's.
+const [pw] = centres('textfield', 'secure');
+if (pw) { front(); ad('--headed', 'mouse-click', '--xy', `${pw[0]},${pw[1]}`); }
+key('return');
+check("the Unlock dialog's saved-password menu unlocks it",
+  waitGone('Unlock other.enc', 15000) && waitText('SQLCipher 4', 15000) ? 'unlocked' : 'still locked', 'unlocked');
+see('…and Save this password keeps it', 'Saved the password for .enc files.');
+check('…on the entry that holds it', saved().find((e) => e.name === 'E2E')?.keywords.join(','), 'Orders,Shoplog,teamkw,enc');
+closeApp();
+launch(locked('again.enc'));
+see('…so the next .enc file opens by itself', 'Opened with the saved password “E2E”', 15000);
+closeApp();
+
+// A matching password that's wrong falls back to the dialog, saying so.
+launch(locked('mismatch.db'));
+waitText('Unlock mismatch.db', 15000);
+see('a wrong saved password falls back to the Unlock dialog', 'No saved password opened this file.');
+const [typed] = centres('textfield', 'secure');
+if (typed) pasteAt(typed, KEY);
+key('return');
+check('…where typing the key still opens it', waitGone('Unlock mismatch.db', 15000) ? 'unlocked' : 'still locked', 'unlocked');
+closeApp();
+
 // ── Help, Settings, About ──
 const DB2 = join(DIR, 'help.db');
 { const d = new DatabaseSync(DB2); d.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes VALUES (1, 'private-note-text');"); d.close(); }
 // The updater's answer lives in the same app data as an installed Querybook: keep the user's.
-const updaterPrefs = join(process.env.APPDATA ?? '', 'com.kevalthumar.querybook', 'updater.json');
+const updaterPrefs = join(CONFIG, 'updater.json');
 const savedPrefs = existsSync(updaterPrefs) ? readFileSync(updaterPrefs) : null;
 if (savedPrefs) unlinkSync(updaterPrefs);
 process.on('exit', () => {
@@ -336,7 +471,6 @@ key('escape');
 closeApp();
 
 // Nothing private in the logs folder: no paths, passwords, or data from the databases.
-const logs = join(process.env.LOCALAPPDATA ?? '', 'com.kevalthumar.querybook', 'logs');
 const leaks = [];
 const scan = (dir) => {
   for (const e of readdirSync(dir, { withFileTypes: true })) {
@@ -344,13 +478,13 @@ const scan = (dir) => {
     if (e.isDirectory()) scan(p);
     else {
       const text = readFileSync(p, 'utf8');
-      for (const secret of [DIR, slash(DIR), 'shop.db', 'help.db', KEY, 'private-note-text', 'pending-before-reload', 'Mallory']) {
+      for (const secret of [DIR, slash(DIR), 'shop.db', 'help.db', 'other.enc', KEY, KEY2, TEAMPASS, 'private-note-text', 'pending-before-reload', 'Mallory']) {
         if (text.includes(secret)) leaks.push(`${e.name}: ${secret}`);
       }
     }
   }
 };
-if (existsSync(logs)) scan(logs);
+if (existsSync(LOGS)) scan(LOGS);
 check('crash reports and the log hold no paths, keys or data', leaks.join(', '), '');
 
 console.log(fails ? `\n${fails} check(s) failed.` : '\nAll checks passed.');

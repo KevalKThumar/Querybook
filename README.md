@@ -245,12 +245,21 @@ cargo test -p shared -p querybook     # SQL builders, formatter, encryption flow
 cargo test -p querybook-ui --lib      # UI logic that runs natively
 ```
 
-On macOS, test the built app end to end through its real UI with
+Test the built app end to end through its real UI with
 [agent-desktop](https://github.com/vercel-labs/agent-desktop) (`npm install -g agent-desktop`).
-It takes keyboard focus for about a minute:
+It takes the keyboard and mouse for a few minutes:
 
 ```sh
-scripts/e2e-macos.sh                  # the app from cargo tauri build; or pass a path to Querybook.app
+scripts/e2e-macos.sh                  # macOS: the app from cargo tauri build; or pass a path to Querybook.app
+node scripts/e2e-windows-linux.mjs    # Windows, or Linux on X11: target/release/querybook(.exe); or pass a path
+```
+
+On Linux without a desktop, the same test runs in Docker (it builds the app in a volume):
+
+```sh
+docker build -t querybook-e2e-linux -f scripts/e2e-linux.Dockerfile scripts
+docker run --rm --shm-size=1g -v "$PWD":/src -v querybook-linux-target:/src/target \
+  -v querybook-linux-cargo:/root/.cargo/registry querybook-e2e-linux
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the project layout and conventions.
