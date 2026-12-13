@@ -1,2 +1,4 @@
 /dist/
 /target/
+# Saved-password exports hold plain-text keys; never commit one.
+querybook-passwords*.json

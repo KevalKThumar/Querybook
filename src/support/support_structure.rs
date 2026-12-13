@@ -18,6 +18,8 @@ pub struct SupportService {
     pub about_open: RwSignal<bool>,
     pub shortcuts_open: RwSignal<bool>,
     pub settings_open: RwSignal<bool>,
+    /// Settings › Saved Passwords…
+    pub passwords_open: RwSignal<bool>,
     /// The updater's state, kept current by the backend's `update-status` events.
     pub update: RwSignal<UpdateStatus>,
     /// Update Now's progress; None when not installing.

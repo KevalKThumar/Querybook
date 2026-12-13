@@ -10,6 +10,7 @@ use leptos::task::spawn_local;
 use leptos_router::hooks::use_navigate;
 use leptos_router::NavigateOptions;
 use shared::format::count;
+use shared::vault::{self, SavedKey};
 use shared::{ErrorKind, FileKind, KeyInput, SessionInfo};
 
 use super::browser_view::browser_view;
@@ -44,6 +45,9 @@ pub fn Browser() -> impl IntoView {
     let cipher_mode = RwSignal::new(CipherMode::Unlock);
     let cipher_error = RwSignal::new(None::<String>);
     let cipher_busy = RwSignal::new(false);
+    // Saved passwords, offered in the Unlock dialog; "Remember" adds the one typed there.
+    let saved = RwSignal::new(Vec::<SavedKey>::new());
+    let remember = RwSignal::new(false);
     let create_table_open = RwSignal::new(false);
     let import_csv_open = RwSignal::new(false);
     let import_csv_path = RwSignal::new(None::<String>);
@@ -128,11 +132,27 @@ pub fn Browser() -> impl IntoView {
         cipher_error.set(None);
         reload_schema.run(());
     };
+    // "Remember": keep the key that just opened this file, for files with its extension.
+    let remember_key = move |key: KeyInput, file: String| {
+        spawn_local(async move {
+            if DatabaseService::vault_remember(&key, &file, toast).await.is_some() {
+                toast.success(&format!("Saved the password for {}.", vault::remember_label(&file)));
+            }
+        });
+    };
     let connect = Callback::new(move |key: Option<KeyInput>| {
         cipher_busy.set(true);
+        let keep = key.clone().filter(|_| {
+            cipher_open.get_untracked() && cipher_mode.get_untracked() == CipherMode::Unlock && remember.get_untracked()
+        });
         spawn_local(async move {
             match DatabaseService::connect(key).await {
-                Ok(i) => after_connect(i),
+                Ok(i) => {
+                    if let Some(k) = keep {
+                        remember_key(k, i.name.clone());
+                    }
+                    after_connect(i)
+                }
                 Err(e) if e.kind == ErrorKind::NeedsKey => {
                     cipher_mode.set(CipherMode::Unlock);
                     cipher_error.set(None);
@@ -154,6 +174,40 @@ pub fn Browser() -> impl IntoView {
         cipher_mode.set(CipherMode::Unlock);
         cipher_error.set(None);
         cipher_open.set(true);
+    });
+    // Keval Thumar
+    // An encrypted file: try the saved passwords whose keywords match its name, best
+    // first, then ask. Only a wrong key moves on to the next one. Each try is one key
+    // derivation and leaves nothing behind (no state, no history; the log says WrongKey).
+    let auto_unlock = Callback::new(move |_: ()| {
+        let name = file_name.get_untracked();
+        cipher_busy.set(true);
+        spawn_local(async move {
+            let list = DatabaseService::vault_load(toast).await;
+            let picks: Vec<SavedKey> = vault::candidates(&list.entries, &name).into_iter().cloned().collect();
+            saved.set(list.entries);
+            let mut failure = None;
+            for pick in &picks {
+                match DatabaseService::connect(Some(pick.key.clone())).await {
+                    Ok(i) => {
+                        cipher_busy.set(false);
+                        toast.success(&format!("Opened with the saved password “{}”.", pick.name));
+                        after_connect(i);
+                        return;
+                    }
+                    Err(e) if e.kind == ErrorKind::WrongKey => {}
+                    Err(e) => {
+                        failure = Some(e.message);
+                        break;
+                    }
+                }
+            }
+            cipher_busy.set(false);
+            on_unlock.run(());
+            if !picks.is_empty() {
+                cipher_error.set(Some(failure.unwrap_or_else(|| "No saved password opened this file.".into())));
+            }
+        });
     });
     let on_encryption = Callback::new(move |_: ()| {
         if in_txn.get_untracked() {
@@ -284,7 +338,7 @@ pub fn Browser() -> impl IntoView {
         info.set(Some(i));
         match kind {
             FileKind::Plain => connect.run(None),
-            FileKind::Encrypted => on_unlock.run(()),
+            FileKind::Encrypted => auto_unlock.run(()),
             FileKind::New => {
                 cipher_mode.set(CipherMode::Create);
                 cipher_open.set(true);
@@ -310,6 +364,8 @@ pub fn Browser() -> impl IntoView {
         cipher_mode.into(),
         cipher_error,
         cipher_busy.into(),
+        saved.into(),
+        remember,
         create_table_open,
         import_csv_open,
         import_csv_path.into(),
@@ -323,7 +379,8 @@ pub fn Browser() -> impl IntoView {
         on_changed,
         on_write,
         on_revert,
-        on_unlock,
+        // The locked window's Unlock… tries the saved passwords again (the list may have changed).
+        auto_unlock,
         on_encryption,
         on_new_table,
         on_import_csv,

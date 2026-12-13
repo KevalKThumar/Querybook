@@ -33,7 +33,7 @@ Querybook/
 │                         # change history (history.rs), crash reports and log (crash.rs, applog.rs),
 │                         # blank-window watchdog, Help links (support.rs), updates (updater.rs)
 ├── packaging/            # winget / Homebrew / AUR / Cloudsmith templates the release workflow fills in
-├── scripts/              # E2E tests (e2e-windows.mjs, e2e-macos.sh), release/latest-json.mjs
+├── scripts/              # E2E tests (e2e-macos.sh, e2e-windows-linux.mjs, e2e-linux.Dockerfile), release/latest-json.mjs
 ├── .cargo/config.toml    # SQLite compile flags (the preupdate hook the change history uses)
 ├── styles/               # global.scss (only @use lines), variables, mixins, base
 └── assets/               # vendored Bootstrap + icons, the app logo

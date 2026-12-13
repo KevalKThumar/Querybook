@@ -12,6 +12,7 @@ pub mod keys;
 pub mod lexer;
 pub mod sql;
 pub mod support;
+pub mod vault;
 
 /// One SQLite value as it crosses the IPC bridge.
 ///

@@ -36,6 +36,7 @@ computer: the only network request Querybook makes is the update check, and only
 
 **Encryption (SQLCipher 4)**
 - Opens encrypted databases with a passphrase or a raw key (64 or 96 hex characters).
+- **Saved passwords** (Settings › Saved Passwords…): keywords such as `Orders, Shoplog` pick the password for a file by its name or extension, so it opens without asking. Share the list with your team as JSON (Export… / Import…).
 - Can create an encrypted database, encrypt an existing one, change its key, or remove encryption.
 - Uses SQLCipher 4 default settings only: page size 4096, KDF 256,000 iterations, HMAC and KDF SHA512, plaintext header 0. These are the defaults DB Browser for SQLite and the `sqlcipher` CLI use.
 
@@ -244,12 +245,21 @@ cargo test -p shared -p querybook     # SQL builders, formatter, encryption flow
 cargo test -p querybook-ui --lib      # UI logic that runs natively
 ```
 
-On macOS, test the built app end to end through its real UI with
+Test the built app end to end through its real UI with
 [agent-desktop](https://github.com/vercel-labs/agent-desktop) (`npm install -g agent-desktop`).
-It takes keyboard focus for about a minute:
+It takes the keyboard and mouse for a few minutes:
 
 ```sh
-scripts/e2e-macos.sh                  # the app from cargo tauri build; or pass a path to Querybook.app
+scripts/e2e-macos.sh                  # macOS: the app from cargo tauri build; or pass a path to Querybook.app
+node scripts/e2e-windows-linux.mjs    # Windows, or Linux on X11: target/release/querybook(.exe); or pass a path
+```
+
+On Linux without a desktop, the same test runs in Docker (it builds the app in a volume):
+
+```sh
+docker build -t querybook-e2e-linux -f scripts/e2e-linux.Dockerfile scripts
+docker run --rm --shm-size=1g -v "$PWD":/src -v querybook-linux-target:/src/target \
+  -v querybook-linux-cargo:/root/.cargo/registry querybook-e2e-linux
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the project layout and conventions.

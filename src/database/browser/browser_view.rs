@@ -4,6 +4,7 @@
 
 use leptos::prelude::*;
 use shared::format::count;
+use shared::vault::SavedKey;
 use shared::KeyInput;
 
 use crate::database::components::change_history::change_history_component::ChangeHistory;
@@ -40,6 +41,8 @@ pub fn browser_view(
     cipher_mode: Signal<CipherMode>,
     cipher_error: RwSignal<Option<String>>,
     cipher_busy: Signal<bool>,
+    saved: Signal<Vec<SavedKey>>,
+    remember: RwSignal<bool>,
     create_table_open: RwSignal<bool>,
     import_csv_open: RwSignal<bool>,
     import_csv_path: Signal<Option<String>>,
@@ -138,8 +141,12 @@ pub fn browser_view(
                                 fallback=|| view! { <div class="spinner-border spinner-border-sm"></div><div>"Opening…"</div> }
                             >
                                 <i class="bi bi-lock"></i>
-                                <div>{move || format!("{} is locked.", file_name.get())}</div>
-                                <button class="btn btn-sm btn-primary" on:click=move |_| on_unlock.run(())>"Unlock…"</button>
+                                <div>{move || if cipher_busy.get() {
+                                    "Trying saved passwords…".to_string()
+                                } else {
+                                    format!("{} is locked.", file_name.get())
+                                }}</div>
+                                <button class="btn btn-sm btn-primary" disabled=move || cipher_busy.get() on:click=move |_| on_unlock.run(())>"Unlock…"</button>
                             </Show>
                         </div>
                     }
@@ -248,6 +255,8 @@ pub fn browser_view(
                 file_name=file_name
                 error=cipher_error
                 busy=cipher_busy
+                saved=saved
+                remember=remember
                 on_submit=on_cipher_submit
                 on_cancel=on_cipher_cancel
             />

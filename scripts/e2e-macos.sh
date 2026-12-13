@@ -7,7 +7,8 @@
 # pages), the cell inspector opening on click, the close
 # prompt, opening any extension (File › Open, Finder, Open With), the Dock icon's recent
 # databases, encrypt / unlock / change / remove encryption (change and remove need the
-# current password), then the Help menu, Settings and About, the one-time update question,
+# current password), saved passwords (Settings list, auto-unlock by keyword, the Unlock
+# dialog's menu and Save checkbox, export / import), then the Help menu, Settings and About, the one-time update question,
 # the blank-window watchdog (Reload keeps pending changes), a test crash and the report the
 # next launch offers, and that the logs folder holds no paths, keys or data.
 #
@@ -159,6 +160,12 @@ agent-desktop permissions | jq -e '.data.accessibility.state == "granted"' >/dev
 PREFS=com.kevalthumar.querybook
 defaults export $PREFS "$DIR/prefs.plist" 2>/dev/null
 trap 'if [ -s "$DIR/prefs.plist" ]; then defaults import $PREFS "$DIR/prefs.plist"; else defaults delete $PREFS NSOSPLastRootDirectory 2>/dev/null; fi' EXIT
+# Saved passwords live in the app's config folder: keep the user's aside and start with none, so
+# an encrypted file below reaches the Unlock dialog unless a test saved its password.
+PWFILE="$HOME/Library/Application Support/com.kevalthumar.querybook/passwords.json"
+[ -f "$PWFILE" ] && mv "$PWFILE" "$DIR/passwords.json.saved"
+restore_passwords() { if [ -f "$DIR/passwords.json.saved" ]; then mv "$DIR/passwords.json.saved" "$PWFILE"; else rm -f "$PWFILE"; fi; }
+trap "$(trap -p EXIT | sed -E "s/^trap -- '(.*)' EXIT$/\1/"); restore_passwords" EXIT
 
 sqlite3 "$DB" <<'SQL'
 CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE, notes TEXT);
@@ -172,11 +179,11 @@ WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 300000)
 INSERT INTO big SELECT i, printf('item-%06d', i), CASE i % 3 WHEN 0 THEN 'alpha' WHEN 1 THEN 'beta' ELSE 'gamma' END, i % 100 FROM r;
 CREATE VIEW big_v AS SELECT id, label FROM big WHERE id % 7 = 0;
 SQL
-# Databases named like app exports: a plain .Logger and a SQLCipher .Veroval.
-LOGGER=$DIR/shop.Logger VEROVAL=$DIR/shop.Veroval
-cp "$DB" "$LOGGER"
+# Databases named like app exports: a plain .Shoplog and a SQLCipher .Orders.
+SHOPLOG=$DIR/shop.Shoplog ORDERS=$DIR/shop.Orders
+cp "$DB" "$SHOPLOG"
 command -v sqlcipher >/dev/null &&
-  sqlcipher "$DB" "ATTACH DATABASE '$VEROVAL' AS v KEY '$KEY'; SELECT sqlcipher_export('v'); DETACH DATABASE v;" >/dev/null
+  sqlcipher "$DB" "ATTACH DATABASE '$ORDERS' AS v KEY '$KEY'; SELECT sqlcipher_export('v'); DETACH DATABASE v;" >/dev/null
 open_db
 check "opens the database from Finder" "$(ad list-windows --app Querybook | jq -r '.data[0].title')" "shop.db"
 
@@ -370,26 +377,26 @@ printf '%s\n' 'import Foundation' \
 defaults write $PREFS NSOSPLastRootDirectory -data "$(swift "$DIR/bookmark.swift" "$DIR" 2>/dev/null)"
 key cmd+o                                      # the Open panel, unfiltered
 for _ in $(seq 30); do   # the panel's service can take a while to start
-  r=$(ad snapshot --app Querybook --surface sheet | jq -r 'first(.. | objects | select(.ref_id and any(.children[]?; .value == "shop.Logger")) | .ref_id) // empty')
+  r=$(ad snapshot --app Querybook --surface sheet | jq -r 'first(.. | objects | select(.ref_id and any(.children[]?; .value == "shop.Shoplog")) | .ref_id) // empty')
   [ -n "$r" ] && break; sleep 0.5
 done
 if [ -n "$r" ]; then
   ad click "$r" >/dev/null   # can report a failure though it opened the file: the panel closes under it
 else
-  echo "  (shop.Logger isn't listed in the Open panel; windows: $(windows))"
+  echo "  (shop.Shoplog isn't listed in the Open panel; windows: $(windows))"
   ad find --app Querybook --surface sheet --role button --name Cancel | jq -r '.data.matches[0].ref_id' | xargs agent-desktop click >/dev/null 2>&1
 fi
-for _ in 1 2 3 4 5 6 7 8 9 10; do [[ $(windows) == *shop.Logger* ]] && break; sleep 0.5; done
-check "File › Open opens a .Logger database" "$(windows | tr ',' '\n' | grep -c '^shop.Logger$')" 1
-if [ -f "$VEROVAL" ]; then
-  open -a "$APP" "$VEROVAL"; wait_text "Unlock shop.Veroval" 15000
+for _ in 1 2 3 4 5 6 7 8 9 10; do [[ $(windows) == *shop.Shoplog* ]] && break; sleep 0.5; done
+check "File › Open opens a .Shoplog database" "$(windows | tr ',' '\n' | grep -c '^shop.Shoplog$')" 1
+if [ -f "$ORDERS" ]; then
+  open -a "$APP" "$ORDERS"; wait_text "Unlock shop.Orders" 15000
   type_into "$(ref textfield '' --state secure)" "$KEY"; key return
   # The Unlock dialog itself mentions "SQLCipher 4", so wait for it to close first.
-  wait_gone "Unlock shop.Veroval" && wait_text "SQLCipher 4" &&
-    check "an encrypted .Veroval from Finder unlocks with its key" ok ok ||
-    check "an encrypted .Veroval from Finder unlocks with its key" "still locked" "unlocked"
+  wait_gone "Unlock shop.Orders" && wait_text "SQLCipher 4" &&
+    check "an encrypted .Orders from Finder unlocks with its key" ok ok ||
+    check "an encrypted .Orders from Finder unlocks with its key" "still locked" "unlocked"
 else
-  echo "  (no sqlcipher CLI: skipped the encrypted .Veroval)"
+  echo "  (no sqlcipher CLI: skipped the encrypted .Orders)"
 fi
 key cmd+n; sleep 1.5                           # New still suggests database.db
 check "New still suggests database.db" "$(ad find --app Querybook --role textfield --text database.db | jq -r '.data.matches | length > 0')" true
@@ -441,16 +448,16 @@ dock_pick() {
 wait_window() { for _ in $(seq 20); do [[ ,$(windows), == *,$1,* ]] && return 0; sleep 0.5; done; return 1; }
 # Copies named for this run: the Dock remembers names from earlier runs.
 id=${DIR##*.}; DOCKDB=$DIR/dock-$id.db
-cp "$LOGGER" "$DOCKDB"
+cp "$SHOPLOG" "$DOCKDB"
 open -a "$APP" "$DOCKDB"; wait_window "dock-$id.db"
 check "the Dock icon's menu lists a database once it's open" "$(dock_lists "dock-$id.db")" true
-if [ -f "$VEROVAL" ]; then
-  DOCKENC=$DIR/dock-$id.Veroval; cp "$VEROVAL" "$DOCKENC"
-  open -a "$APP" "$DOCKENC"; wait_text "Unlock dock-$id.Veroval" 15000
-  check "…not an encrypted one still waiting at the Unlock prompt" "$(dock_lists "dock-$id.Veroval")" false
+if [ -f "$ORDERS" ]; then
+  DOCKENC=$DIR/dock-$id.Orders; cp "$ORDERS" "$DOCKENC"
+  open -a "$APP" "$DOCKENC"; wait_text "Unlock dock-$id.Orders" 15000
+  check "…not an encrypted one still waiting at the Unlock prompt" "$(dock_lists "dock-$id.Orders")" false
   type_into "$(ref textfield '' --state secure)" "$KEY"; key return
-  wait_gone "Unlock dock-$id.Veroval"
-  check "…and lists it once unlocked" "$(dock_lists "dock-$id.Veroval")" true
+  wait_gone "Unlock dock-$id.Orders"
+  check "…and lists it once unlocked" "$(dock_lists "dock-$id.Orders")" true
 fi
 # Picking it in the Dock's menu opens it again, the way Finder does (RunEvent::Opened).
 ad --headed focus-window --app Querybook --title "dock-$id.db" >/dev/null; key cmd+w
@@ -503,6 +510,101 @@ wait_text "Not encrypted" 15000 || {   # a key lost in typing gets the same refu
   click button "Remove encryption"; wait_text "Not encrypted" 15000; }
 check "remove encryption" "$(head -c 15 "$DB") $(q 'pragma integrity_check')" "SQLite format 3 ok"
 quit
+
+# ── Saved passwords ──
+TEAMPASS=e2e-team-pass-44
+if [ -f "$ORDERS" ]; then
+  open_db
+  key cmd+,; click button "Saved Passwords…"
+  see "Settings › Saved Passwords… opens the list" "No saved passwords yet"
+  add_password() {   # name, keywords, password
+    click button "Add Password"; wait_text "Add a password"
+    type_into "$(ref textfield Orders)" "$1"   # the Name field (its placeholder; Keywords' comes second)
+    type_into "$(ref textfield 'Orders, Shoplog')" "$2"
+    type_into "$(ref textfield '' --state secure)" "$3"
+    click button Save --exact
+  }
+  add_password E2E "Orders, Shoplog" "$KEY"
+  see "…Add Password saves one" "Saved “E2E”"
+  check "…to passwords.json, with its keywords" "$(jq -r '.entries[0] | .name + " " + (.keywords | join(","))' "$PWFILE" 2>/dev/null)" "E2E Orders,Shoplog"
+  check "…readable only by the user" "$(stat -f %Lp "$PWFILE" 2>/dev/null)" 600
+  add_password Wrong mismatch "$KEY2"
+  see "…a second one" "Saved “Wrong”"
+  check "the list never shows a password" "$(ad snapshot --app Querybook | grep -cF -e "$KEY" -e "$KEY2")" 0
+
+  # Export: the Save panel's own button (posted keys don't reach the out-of-process panel).
+  click button "Export…"
+  for _ in $(seq 30); do
+    r=$(ad find --app Querybook --surface sheet --role button --name Save | jq -r '.data.matches[0].ref_id // empty')
+    [ -n "$r" ] && break; sleep 0.5
+  done
+  [ -n "$r" ] && ad click "$r" >/dev/null
+  wait_text "Passwords exported to" 10000
+  out=$(first_value "Passwords exported to" | sed -E 's/^Passwords exported to (.*)\. The file isn.t encrypted.*$/\1/')
+  check "Export… writes the list as JSON" "$(jq -r '"\(.version) \(.entries | length)"' "$out" 2>/dev/null)" "1 2"
+  [ -f "$out" ] && [[ $out != $DIR/* ]] && rm -f "$out"   # the panel may have started outside $DIR
+
+  # Import merges by name: E2E gains a keyword, Team is added.
+  printf '{"version":1,"entries":[{"name":"e2e","key":{"mode":"Passphrase","value":"%s"},"keywords":["teamkw"]},{"name":"Team","key":{"mode":"Passphrase","value":"%s"},"keywords":["teamfile"]}]}' \
+    "$KEY" "$TEAMPASS" >"$DIR/team-passwords.json"
+  click button "Import…"
+  for _ in $(seq 30); do   # the Open panel starts in $DIR (the bookmark set above)
+    r=$(ad snapshot --app Querybook --surface sheet | jq -r 'first(.. | objects | select(.ref_id and any(.children[]?; .value == "team-passwords.json")) | .ref_id) // empty')
+    [ -n "$r" ] && break; sleep 0.5
+  done
+  if [ -n "$r" ]; then ad click "$r" >/dev/null; else echo "  (team-passwords.json isn't listed in the Open panel)"; fi
+  see "Import… merges a team file" "Imported: 1 new, 1 updated."
+  check "…by name, keeping the keywords" \
+    "$(jq -r '[.entries[] | .name + ":" + (.keywords | join(","))] | join(" ")' "$PWFILE" 2>/dev/null)" "E2E:Orders,Shoplog,teamkw Wrong:mismatch Team:teamfile"
+  key escape
+  quit
+
+  # A keyword in the extension opens the file with no Unlock dialog.
+  cp "$ORDERS" "$DIR/pw-1.Orders"
+  open -a "$APP" "$DIR/pw-1.Orders"
+  see "a saved password whose keyword is in the name opens the file" "Opened with the saved password “E2E”" 15000
+  check "…without the Unlock dialog" "$(ad find --app Querybook --role statictext --text 'Unlock pw-1.Orders' | jq '.data.matches | length')" 0
+  quit
+
+  # No keyword matches: the Unlock dialog's menu fills the password; Save keeps it for .enc files.
+  cp "$ORDERS" "$DIR/other.enc"
+  open -a "$APP" "$DIR/other.enc"; wait_text "Unlock other.enc" 15000
+  click combobox "Saved password"   # a <select>: clicking it opens a native menu of the entries
+  for _ in $(seq 10); do
+    r=$(ad find --app Querybook --role menuitem --text "E2E —" | jq -r '.data.matches[0].ref_id // empty')
+    [ -n "$r" ] && break; sleep 0.4
+  done
+  if [ -n "$r" ]; then ad click "$r" >/dev/null; else echo "  (no E2E item in the saved-password menu)"; fi
+  picked=; for _ in $(seq 10); do   # WebKit's accessibility tree catches up after the menu closes
+    picked=$(ad find --app Querybook --role combobox --name 'Saved password' | jq -r '.data.matches[0].value')
+    [ "$picked" == "E2E — Orders, Shoplog, teamkw" ] && break; sleep 0.4
+  done
+  check "…picking it fills the dialog" "$picked" "E2E — Orders, Shoplog, teamkw"
+  click checkbox "Save this password for .enc files"
+  # Return in the password field submits; a button named Open would also match the toolbar's, behind the dialog.
+  ad focus "$(ref textfield '' --state secure)" >/dev/null; key return
+  wait_gone "Unlock other.enc" && wait_text "SQLCipher 4" &&
+    check "the Unlock dialog's saved-password menu unlocks it" ok ok ||
+    check "the Unlock dialog's saved-password menu unlocks it" "still locked" "unlocked"
+  see "…and Save this password keeps it" "Saved the password for .enc files."
+  check "…on the entry that holds it" "$(jq -r '.entries[] | select(.name == "E2E") | .keywords | join(",")' "$PWFILE" 2>/dev/null)" "Orders,Shoplog,teamkw,enc"
+  quit
+  cp "$ORDERS" "$DIR/again.enc"
+  open -a "$APP" "$DIR/again.enc"
+  see "…so the next .enc file opens by itself" "Opened with the saved password “E2E”" 15000
+  quit
+
+  # A matching password that's wrong falls back to the dialog, saying so.
+  cp "$ORDERS" "$DIR/mismatch.db"
+  open -a "$APP" "$DIR/mismatch.db"; wait_text "Unlock mismatch.db" 15000
+  see "a wrong saved password falls back to the Unlock dialog" "No saved password opened this file."
+  type_into "$(ref textfield '' --state secure)" "$KEY"; key return
+  wait_gone "Unlock mismatch.db" && check "…where typing the key still opens it" ok ok ||
+    check "…where typing the key still opens it" "still locked" "unlocked"
+  quit
+else
+  echo "  (no sqlcipher CLI: skipped saved passwords)"
+fi
 
 # ── Help, Settings, About, updates ──
 # The update answer lives in the app's own config folder: keep the user's.
@@ -571,6 +673,6 @@ quit
 
 # Nothing private in the logs folder: no paths, passwords, or data from the databases.
 LOGS="$HOME/Library/Logs/com.kevalthumar.querybook"
-leaks=$(grep -rlF -e "$DIR" -e "$KEY" -e "$KEY2" -e private-note-text -e pending-before-reload "$LOGS" 2>/dev/null | tr '\n' ' ')
+leaks=$(grep -rlF -e "$DIR" -e "$KEY" -e "$KEY2" -e "$TEAMPASS" -e private-note-text -e pending-before-reload "$LOGS" 2>/dev/null | tr '\n' ' ')
 check "crash reports and the log hold no paths, keys or data" "$leaks" ""
 echo; [ "$FAILS" -eq 0 ] && echo "All checks passed." || { echo "$FAILS check(s) failed."; exit 1; }

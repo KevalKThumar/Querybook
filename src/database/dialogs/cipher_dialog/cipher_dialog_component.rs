@@ -3,10 +3,12 @@
 //! Serves three flows (see `CipherMode`): unlock an encrypted file, optionally
 //! encrypt a brand-new file, and set / change / remove the key of the open
 //! database. Only SQLCipher 4 defaults are supported; they're shown read-only.
+//! Unlocking also offers the saved passwords and a "Remember" checkbox.
 //!
 //! Author: Keval Thumar
 
 use leptos::prelude::*;
+use shared::vault::{self, SavedKey};
 use shared::KeyInput;
 
 use super::cipher_dialog_view::cipher_dialog_view;
@@ -20,6 +22,10 @@ pub fn CipherDialog(
     /// Inline error (wrong key, mismatch, …) — owned by the caller so it can set backend errors.
     error: RwSignal<Option<String>>,
     #[prop(into)] busy: Signal<bool>,
+    /// Saved passwords, offered as a dropdown when unlocking.
+    #[prop(into)] saved: Signal<Vec<SavedKey>>,
+    /// "Remember" ticked; owned by the caller, which saves the key once it opens the file.
+    remember: RwSignal<bool>,
     /// (`Some(key)` to unlock / encrypt, `None` = "don't encrypt" (Create) or "remove encryption" (Change);
     /// the current key as typed, needed to change or remove an existing one).
     on_submit: Callback<(Option<KeyInput>, String)>,
@@ -37,6 +43,24 @@ pub fn CipherDialog(
             password.set(String::new());
             confirm.set(String::new());
             raw_key.set(false);
+            remember.set(false);
+        }
+    });
+
+    let unlocking = Signal::derive(move || mode.get() == CipherMode::Unlock);
+    let show_saved = Signal::derive(move || unlocking.get() && saved.with(|s| !s.is_empty()));
+    let remember_label =
+        Signal::derive(move || format!("Save this password for {}", vault::remember_label(&file_name.get())));
+    // Picking a saved password fills the field; Open (or Enter) tries it.
+    let on_pick = Callback::new(move |i: usize| {
+        if let Some(entry) = saved.with_untracked(|s| s.get(i).cloned()) {
+            let (secret, raw) = match entry.key {
+                KeyInput::Passphrase(p) => (p, false),
+                KeyInput::RawHex(h) => (h, true),
+            };
+            password.set(secret);
+            raw_key.set(raw);
+            error.set(None);
         }
     });
 
@@ -91,6 +115,12 @@ pub fn CipherDialog(
         confirm,
         raw_key,
         needs_confirm,
+        saved,
+        show_saved,
+        on_pick,
+        unlocking,
+        remember,
+        remember_label,
         error.into(),
         busy,
         on_confirm,
